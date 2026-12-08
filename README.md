@@ -127,21 +127,31 @@ a trusted LAN/VPN; never forward port 80 to the public internet.
 | Core-provided libraries | WiFi, WebServer, Preferences, ESP RainMaker, WiFiProv, Wire |
 | RTC driver | Built-in DS3231 I2C support; no additional library |
 
-The custom partition table reserves 24 KB for NVS, OTA metadata, and two
-approximately 1.9 MB OTA app slots. There is no filesystem partition because
-the firmware does not use one. Use this same partition table when building with
-Arduino IDE. A firmware upload that changes the partition table can erase
-previously stored settings; the firmware will then start with the relay ON
-unless a valid pause record remains.
+The custom partition table reserves 20 KB for NVS, 8 KB for OTA metadata, two
+0x1F0000-byte OTA app slots, and 24 KB for RainMaker factory NVS. The app and
+OTA metadata offsets match the Arduino-ESP32 PlatformIO uploader (app at
+`0x10000`, OTA metadata at `0xE000`). There is no filesystem or core-dump
+partition because the firmware does not use a filesystem and both OTA slots
+must remain large enough for the complete application. Use this same
+partition table when building with Arduino IDE. A firmware upload that changes
+the partition table can erase previously stored settings; the firmware will
+then start with the relay ON unless a valid pause record remains.
+The ESP-IDF boot log may report that no core-dump partition was found; this is
+expected and does not prevent normal operation.
 
 The PlatformIO pre-build hook in `scripts/patch_rmaker_sntp.py` updates the
 bundled RainMaker header's deprecated `sntp.h` include to the supported
 `esp_sntp.h` include. It makes only this idempotent, one-line change in the
 installed framework package and fails clearly if the expected header changes.
 
-The current all-interfaces build uses about 63 KB of RAM (19%) and 99.8% of
-the 2,031,616-byte OTA app slot, leaving only about 3.5 KB for firmware growth.
-Keep this tight flash budget in mind before adding libraries or features.
+The `scripts/compress_web_page.py` pre-build hook gzip-compresses the embedded
+dashboard and generates a header under `.pio/build`; the server marks the page
+as gzip encoded, which current browsers decode automatically. This keeps the
+all-interfaces firmware within both OTA slots without disabling the optional
+DS3231 support. The current firmware image is about 2,016,448 bytes, leaving
+about 15 KB in each 0x1F0000-byte slot. RAM use is about 63 KB (19%). Recheck
+the raw `.bin` size after adding libraries or features; the ELF size report
+alone does not include the full image-header overhead.
 
 Build and upload from VS Code / PlatformIO:
 

@@ -8,6 +8,7 @@
 #include <time.h>
 #include <sys/time.h>
 #include <esp_sntp.h>
+#include <esp_system.h>
 #include <Preferences.h>
 #include <WiFi.h>
 #include <ArduinoJson.h>
@@ -25,6 +26,7 @@
 #if ENABLE_WEB
 #include <FS.h>
 #include <WebServer.h>
+#include "web_page_gzip.h"
 #endif
 
 #if ENABLE_RAINMAKER
@@ -1778,7 +1780,10 @@ void beginWebServer() {
   }
   webServer->on("/", HTTP_GET, []() {
     if (!authenticateWebClient()) return;
-    webServer->send_P(200, "text/html; charset=utf-8", WEB_PAGE);
+    webServer->sendHeader("Content-Encoding", "gzip");
+    webServer->send_P(200, "text/html; charset=utf-8",
+                      reinterpret_cast<PGM_P>(WEB_PAGE_GZIP),
+                      WEB_PAGE_GZIP_LENGTH);
   });
   webServer->on("/api/status", HTTP_GET, handleWebStatus);
   webServer->on("/api/settings", HTTP_GET, handleAdminSettingsGet);
@@ -2385,8 +2390,13 @@ void networkEvent(arduino_event_t *event) {
 }  // namespace
 
 void setup() {
-  initializeAdminDefaults();
   Serial.begin(115200);
+  Serial.printf("\r\n[BOOT] setup entered; reset reason=%d\r\n",
+                static_cast<int>(esp_reset_reason()));
+  Serial.flush();
+
+  initializeAdminDefaults();
+  Serial.println("[BOOT] compiled defaults initialized");
   const uint32_t serialStart = millis();
   while (!Serial && static_cast<uint32_t>(millis() - serialStart) < 1500U) {
     yield();
@@ -2398,15 +2408,20 @@ void setup() {
   } else {
     logMessage(LOG_ERROR, "Could not create NVS persistence mutex");
   }
+  Serial.printf("[BOOT] NVS initialization complete (ready=%d)\r\n",
+                preferencesReady ? 1 : 0);
   if (preferencesReady) {
     loadAdminSettings();
   } else {
     logMessage(LOG_ERROR, "Could not open NVS preferences; admin settings disabled");
   }
+  Serial.println("[BOOT] admin settings load complete");
   setenv("TZ", adminSettings.timezone, 1);
   tzset();
   beginDs3231();
+  Serial.println("[BOOT] RTC initialization complete");
   if (preferencesReady) restorePauseState();
+  Serial.println("[BOOT] pause state restore complete");
   reportStartupBanner();
 
   pinMode(adminSettings.triggerPin, INPUT_PULLUP);

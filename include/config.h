@@ -55,6 +55,16 @@
 #ifndef ENABLE_TELEGRAM
 #define ENABLE_TELEGRAM 1
 #endif
+#ifndef ENABLE_DS3231_RTC
+#define ENABLE_DS3231_RTC 1
+#endif
+
+#ifndef RTC_SDA_PIN
+#define RTC_SDA_PIN 21
+#endif
+#ifndef RTC_SCL_PIN
+#define RTC_SCL_PIN 22
+#endif
 
 #ifndef WEB_PORT
 #define WEB_PORT 80
@@ -84,6 +94,8 @@
 static_assert(PAUSE_DURATION_SECONDS > 0, "Pause duration must be positive");
 static_assert(PAUSE_DURATION_SECONDS <= 4294967UL,
               "Pause duration must fit in the rollover-safe millisecond timer");
+static_assert(RTC_SDA_PIN != RTC_SCL_PIN,
+              "DS3231 SDA and SCL pins must be different");
 static_assert(RETRIGGER_POLICY == RETRIGGER_RESTART ||
                   RETRIGGER_POLICY == RETRIGGER_IGNORE,
               "RETRIGGER_POLICY must be RESTART or IGNORE");

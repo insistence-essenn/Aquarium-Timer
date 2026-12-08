@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000" viewBox="0 0 1600 1000" role="img" aria-labelledby="title description">
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1200" viewBox="0 0 1600 1200" role="img" aria-labelledby="title description">
   <title id="title">ESP32 relay pause controller wiring diagram</title>
-  <desc id="description">ESP32 GPIO26 drives relay input, GPIO27 connects to a dry-contact button to ground, GPIO25 drives an external LED through a resistor, and the relay contacts are isolated from the low-voltage control wiring.</desc>
+  <desc id="description">ESP32 GPIO26 drives relay input, GPIO27 connects through an optional momentary modular switch to ground with no external switch supply, GPIO25 drives an external LED through a resistor, an optional DS3231 RTC connects to GPIO21 and GPIO22, and the relay contacts are isolated from the low-voltage control wiring.</desc>
   <defs>
     <style>
       text { font-family: "Segoe UI", Arial, sans-serif; fill: #172033; }
@@ -18,6 +18,10 @@
       .relay-signal { stroke: #2684d8; }
       .button-signal { stroke: #8b5bd6; }
       .led-signal { stroke: #e99b17; }
+      .rtc-vcc { stroke: #dc3e36; }
+      .rtc-ground { stroke: #273244; }
+      .rtc-sda { stroke: #2f9e66; }
+      .rtc-scl { stroke: #2684d8; }
       .terminal { fill: #fff; stroke-width: 4; }
       .node { fill: #273244; }
     </style>
@@ -26,11 +30,11 @@
     </marker>
   </defs>
 
-  <rect width="1600" height="1000" fill="#f3f6fa"/>
+  <rect width="1600" height="1080" fill="#f3f6fa"/>
   <text x="42" y="52" class="title">ESP32 Relay Pause Controller — Wiring</text>
   <text x="44" y="82" class="subtitle">Classic ESP32 DevKit / ESP-WROOM-32 · Use GPIO numbers printed on the board, not D-pin labels.</text>
 
-  <rect x="32" y="112" width="1000" height="842" rx="18" fill="#fff" stroke="#cbd5e1" stroke-width="2"/>
+  <rect x="32" y="112" width="1000" height="1060" rx="18" fill="#fff" stroke="#cbd5e1" stroke-width="2"/>
   <text x="58" y="151" class="panel-title">LOW-VOLTAGE CONTROL WIRING</text>
   <rect x="58" y="166" width="285" height="30" rx="15" fill="#e8f4ff"/>
   <text x="200" y="186" text-anchor="middle" class="small">GPIO connections: 3.3 V only</text>
@@ -93,15 +97,16 @@
   <path d="M470 430 H620 V430 H760" class="wire relay-signal"/>
   <text x="585" y="416" text-anchor="middle" class="tiny" fill="#1768ad">relay control</text>
 
-  <!-- Calling-bell pushbutton -->
-  <text x="880" y="516" text-anchor="middle" class="label">CALLING-BELL BUTTON</text>
+  <!-- Optional modular momentary switch; dry contact only -->
+  <text x="880" y="516" text-anchor="middle" class="label">OPTIONAL MODULAR SWITCH</text>
   <line x1="760" y1="566" x2="820" y2="566" class="wire button-signal"/>
   <circle cx="820" cy="566" r="7" fill="#8b5bd6"/>
   <line x1="820" y1="566" x2="884" y2="566" stroke="#8b5bd6" stroke-width="5" stroke-linecap="round"/>
   <circle cx="900" cy="566" r="7" fill="#8b5bd6"/>
   <line x1="884" y1="566" x2="896" y2="543" stroke="#8b5bd6" stroke-width="5" stroke-linecap="round"/>
   <line x1="900" y1="566" x2="960" y2="566" class="wire ground"/>
-  <text x="850" y="600" text-anchor="middle" class="tiny">Normally open · dry contact</text>
+  <text x="850" y="600" text-anchor="middle" class="tiny">Momentary, normally-open dry contact</text>
+  <text x="850" y="620" text-anchor="middle" class="tiny">GPIO27 → switch → GND · no 3.3 V / 5 V supply</text>
   <path d="M470 528 H620 V566 H760" class="wire button-signal"/>
   <text x="584" y="548" text-anchor="middle" class="tiny" fill="#7040b8">button input</text>
   <path d="M960 566 V840" class="wire ground"/>
@@ -133,8 +138,34 @@
   <rect x="58" y="894" width="948" height="38" rx="8" fill="#fff7e6" stroke="#f1c979"/>
   <text x="75" y="919" class="small">If using a separate regulated 5 V relay supply, connect its negative to ESP32 GND. Never connect +5 V to a GPIO.</text>
 
+  <rect x="58" y="944" width="948" height="210" rx="10" fill="#edf8f7" stroke="#8ac9c0" stroke-width="2"/>
+  <text x="76" y="971" class="label">OPTIONAL DS3231 BATTERY-BACKED RTC — WIRING</text>
+  <text x="275" y="997" text-anchor="middle" class="tiny">ESP32</text>
+  <text x="865" y="997" text-anchor="middle" class="tiny">DS3231 MODULE</text>
+
+  <rect x="750" y="1002" width="232" height="122" rx="8" fill="#fff" stroke="#7ca99f" stroke-width="2"/>
+  <text x="770" y="1024" class="tiny">VCC</text>
+  <text x="770" y="1054" class="tiny">GND</text>
+  <text x="770" y="1084" class="tiny">SDA</text>
+  <text x="770" y="1114" class="tiny">SCL</text>
+
+  <text x="86" y="1024" class="tiny">3V3</text>
+  <path d="M285 1018 H750" class="wire rtc-vcc" style="stroke-width:4"/>
+  <circle cx="750" cy="1018" r="5" fill="#dc3e36"/>
+  <text x="86" y="1054" class="tiny">GND</text>
+  <path d="M285 1048 H750" class="wire rtc-ground" style="stroke-width:4"/>
+  <circle cx="750" cy="1048" r="5" fill="#273244"/>
+  <text x="86" y="1084" class="tiny">GPIO21</text>
+  <path d="M285 1078 H750" class="wire rtc-sda" style="stroke-width:4"/>
+  <circle cx="750" cy="1078" r="5" fill="#2f9e66"/>
+  <text x="86" y="1114" class="tiny">GPIO22</text>
+  <path d="M285 1108 H750" class="wire rtc-scl" style="stroke-width:4"/>
+  <circle cx="750" cy="1108" r="5" fill="#2684d8"/>
+
+  <text x="76" y="1143" class="tiny">Use a 3.3 V-compatible RTC/I2C bus; never pull SDA/SCL up to 5 V. Fit the module backup cell as specified by its manufacturer.</text>
+
   <!-- Isolated contact side -->
-  <rect x="1052" y="112" width="516" height="842" rx="18" fill="#fff" stroke="#e2a8a2" stroke-width="2"/>
+  <rect x="1052" y="112" width="516" height="930" rx="18" fill="#fff" stroke="#e2a8a2" stroke-width="2"/>
   <text x="1078" y="151" class="panel-title">RELAY CONTACT / LOAD SIDE</text>
   <rect x="1078" y="166" width="455" height="32" rx="16" fill="#fff0ef"/>
   <text x="1305" y="188" text-anchor="middle" class="small" fill="#9e2f28">Electrically isolated from ESP32 GPIO</text>

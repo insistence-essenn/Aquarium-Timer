@@ -3,8 +3,11 @@
 #include <ctype.h>
 #include <stddef.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/time.h>
+#include <esp_sntp.h>
 #include <Preferences.h>
 #include <WiFi.h>
 #include <ArduinoJson.h>
@@ -13,6 +16,10 @@
 #include <freertos/task.h>
 
 #include "config.h"
+#if ENABLE_DS3231_RTC
+#include <Wire.h>
+#endif
+
 #include "secrets.h"
 
 #if ENABLE_WEB
@@ -60,7 +67,32 @@ std::atomic<bool> rainmakerConnected{false};
 std::atomic<bool> telegramConnected{false};
 std::atomic<uint32_t> telegramLastSuccessAt{0};
 std::atomic<bool> restartRequested{false};
+std::atomic<bool> adminSettingsUpdatePending{false};
+std::atomic<uint32_t> configuredPauseDurationSeconds{PAUSE_DURATION_SECONDS};
+std::atomic<bool> rtcDeviceDetected{false};
+std::atomic<bool> rtcClockValid{false};
+std::atomic<bool> networkTimeSyncPending{false};
 uint32_t restartRequestedAt = 0;
+uint32_t rtcLastWriteAttemptAt = 0;
+
+class AdminSettingsUpdateGuard {
+ public:
+  AdminSettingsUpdateGuard() {
+    bool expected = false;
+    acquired_ = adminSettingsUpdatePending.compare_exchange_strong(expected, true);
+  }
+
+  ~AdminSettingsUpdateGuard() {
+    if (acquired_ && !committed_) adminSettingsUpdatePending.store(false);
+  }
+
+  bool acquired() const { return acquired_; }
+  void commit() { committed_ = true; }
+
+ private:
+  bool acquired_ = false;
+  bool committed_ = false;
+};
 
 enum class TriggerSource : uint8_t {
   BOOT,
@@ -255,6 +287,7 @@ void initializeAdminDefaults() {
   adminSettings.version = ADMIN_SETTINGS_VERSION;
   adminSettings.webPort = WEB_PORT;
   adminSettings.pauseDurationSeconds = PAUSE_DURATION_SECONDS;
+  configuredPauseDurationSeconds.store(PAUSE_DURATION_SECONDS);
   adminSettings.persistIntervalMs = PERSIST_INTERVAL_MS;
   adminSettings.buttonDebounceMs = BUTTON_DEBOUNCE_MS;
   adminSettings.statusLedBlinkMs = STATUS_LED_BLINK_INTERVAL_MS;
@@ -317,6 +350,7 @@ void loadAdminSettings() {
     return;
   }
   adminSettings = stored;
+  configuredPauseDurationSeconds.store(adminSettings.pauseDurationSeconds);
 #if !ENABLE_RAINMAKER
   adminSettings.enableRainmaker = 0;
 #endif
@@ -327,13 +361,19 @@ void loadAdminSettings() {
 }
 
 bool saveAdminSettings(AdminSettings settings) {
-  if (!preferencesReady) return false;
+  if (!preferencesReady || persistenceMutex == nullptr ||
+      xSemaphoreTake(persistenceMutex, portMAX_DELAY) != pdTRUE) {
+    return false;
+  }
   settings.magic = ADMIN_SETTINGS_MAGIC;
   settings.version = ADMIN_SETTINGS_VERSION;
   settings.checksum = adminSettingsChecksum(settings);
-  return adminSettingsValid(settings) &&
-         preferences.putBytes("admin", &settings, sizeof(settings)) ==
-             sizeof(settings);
+  const bool valid = adminSettingsValid(settings);
+  const bool saved =
+      valid && preferences.putBytes("admin", &settings, sizeof(settings)) ==
+                   sizeof(settings);
+  xSemaphoreGive(persistenceMutex);
+  return saved;
 }
 
 constexpr uint64_t MIN_VALID_EPOCH = 1700000000ULL;
@@ -349,6 +389,185 @@ bool validEpoch(time_t epoch) {
 bool validSavedEndEpoch(uint64_t epoch) {
   return epoch >= MIN_VALID_EPOCH && epoch <= MAX_VALID_EPOCH;
 }
+
+#if ENABLE_DS3231_RTC
+constexpr uint8_t DS3231_ADDRESS = 0x68;
+constexpr uint32_t RTC_RETRY_INTERVAL_MS = 5000UL;
+
+uint8_t fromBcd(uint8_t value) {
+  return static_cast<uint8_t>((value >> 4U) * 10U + (value & 0x0FU));
+}
+
+uint8_t toBcd(uint8_t value) {
+  return static_cast<uint8_t>(((value / 10U) << 4U) | (value % 10U));
+}
+
+int64_t daysFromCivil(int year, unsigned month, unsigned day) {
+  // Convert the RTC's UTC calendar date without applying the local timezone.
+  year -= month <= 2U;
+  const int era = (year >= 0 ? year : year - 399) / 400;
+  const unsigned yearOfEra = static_cast<unsigned>(year - era * 400);
+  const int adjustedMonth = static_cast<int>(month) + (month > 2U ? -3 : 9);
+  const unsigned dayOfYear =
+      (153U * static_cast<unsigned>(adjustedMonth) + 2U) / 5U + day - 1U;
+  const unsigned dayOfEra =
+      yearOfEra * 365U + yearOfEra / 4U - yearOfEra / 100U + dayOfYear;
+  return static_cast<int64_t>(era) * 146097LL + dayOfEra - 719468LL;
+}
+
+bool readDs3231Register(uint8_t address, uint8_t &value) {
+  Wire.beginTransmission(DS3231_ADDRESS);
+  Wire.write(address);
+  if (Wire.endTransmission(false) != 0 ||
+      Wire.requestFrom(DS3231_ADDRESS, static_cast<uint8_t>(1)) != 1 ||
+      Wire.available() != 1) {
+    return false;
+  }
+  value = static_cast<uint8_t>(Wire.read());
+  return true;
+}
+
+bool readDs3231Utc(time_t &epoch) {
+  Wire.beginTransmission(DS3231_ADDRESS);
+  Wire.write(static_cast<uint8_t>(0));
+  if (Wire.endTransmission(false) != 0 ||
+      Wire.requestFrom(DS3231_ADDRESS, static_cast<uint8_t>(7)) != 7) {
+    return false;
+  }
+  uint8_t registers[7];
+  for (uint8_t &value : registers) {
+    if (Wire.available() != 1) return false;
+    value = static_cast<uint8_t>(Wire.read());
+  }
+
+  uint8_t status = 0;
+  if (!readDs3231Register(0x0F, status) || (status & 0x80U) != 0) return false;
+
+  const uint8_t second = fromBcd(registers[0] & 0x7FU);
+  const uint8_t minute = fromBcd(registers[1] & 0x7FU);
+  uint8_t hour = 0;
+  if ((registers[2] & 0x40U) != 0) {
+    hour = fromBcd(registers[2] & 0x1FU);
+    const bool afternoon = (registers[2] & 0x20U) != 0;
+    if (hour < 1 || hour > 12) return false;
+    hour = static_cast<uint8_t>((hour % 12U) + (afternoon ? 12U : 0U));
+  } else {
+    hour = fromBcd(registers[2] & 0x3FU);
+  }
+  const uint8_t day = fromBcd(registers[4] & 0x3FU);
+  const uint8_t month = fromBcd(registers[5] & 0x1FU);
+  const uint16_t year = static_cast<uint16_t>(2000U + fromBcd(registers[6]) +
+                                               ((registers[5] & 0x80U) ? 100U : 0U));
+  static const uint8_t monthLengths[] =
+      {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  if (year > 2099 || month < 1 || month > 12 || day < 1 ||
+      second > 59 || minute > 59 || hour > 23) {
+    return false;
+  }
+  const bool leapYear = (year % 4U == 0U && year % 100U != 0U) || year % 400U == 0U;
+  const uint8_t maximumDay =
+      month == 2 && leapYear ? 29 : monthLengths[month - 1U];
+  if (day > maximumDay) return false;
+
+  const int64_t seconds = daysFromCivil(year, month, day) * 86400LL +
+                          hour * 3600LL + minute * 60LL + second;
+  if (seconds < 0 || seconds > static_cast<int64_t>(MAX_VALID_EPOCH)) return false;
+  epoch = static_cast<time_t>(seconds);
+  return validEpoch(epoch);
+}
+
+bool writeDs3231Utc(time_t epoch) {
+  if (!validEpoch(epoch)) return false;
+  struct tm utc {};
+  if (gmtime_r(&epoch, &utc) == nullptr || utc.tm_year < 100 ||
+      utc.tm_year > 199) {
+    return false;
+  }
+  Wire.beginTransmission(DS3231_ADDRESS);
+  Wire.write(static_cast<uint8_t>(0));
+  Wire.write(toBcd(static_cast<uint8_t>(utc.tm_sec)));
+  Wire.write(toBcd(static_cast<uint8_t>(utc.tm_min)));
+  Wire.write(toBcd(static_cast<uint8_t>(utc.tm_hour)));
+  Wire.write(toBcd(static_cast<uint8_t>(utc.tm_wday + 1)));
+  Wire.write(toBcd(static_cast<uint8_t>(utc.tm_mday)));
+  Wire.write(toBcd(static_cast<uint8_t>(utc.tm_mon + 1)));
+  Wire.write(toBcd(static_cast<uint8_t>(utc.tm_year % 100)));
+  if (Wire.endTransmission() != 0) return false;
+
+  uint8_t status = 0;
+  if (!readDs3231Register(0x0F, status)) return false;
+  if ((status & 0x80U) != 0) {
+    Wire.beginTransmission(DS3231_ADDRESS);
+    Wire.write(static_cast<uint8_t>(0x0F));
+    Wire.write(static_cast<uint8_t>(status & 0x7FU));
+    if (Wire.endTransmission() != 0) return false;
+  }
+  return true;
+}
+
+void beginDs3231() {
+  if (adminSettings.relayPin == RTC_SDA_PIN ||
+      adminSettings.relayPin == RTC_SCL_PIN ||
+      adminSettings.triggerPin == RTC_SDA_PIN ||
+      adminSettings.triggerPin == RTC_SCL_PIN ||
+      adminSettings.statusLedPin == RTC_SDA_PIN ||
+      adminSettings.statusLedPin == RTC_SCL_PIN) {
+    logMessage(LOG_ERROR, "DS3231 disabled: its I2C pins conflict with configured GPIOs");
+    return;
+  }
+  if (!Wire.begin(RTC_SDA_PIN, RTC_SCL_PIN)) {
+    logMessage(LOG_ERROR, "Could not initialize the DS3231 I2C bus");
+    return;
+  }
+  Wire.setTimeOut(50);
+  Wire.beginTransmission(DS3231_ADDRESS);
+  if (Wire.endTransmission() != 0) {
+    logMessage(LOG_WARN, "DS3231 not detected; timer still uses local millis()");
+    return;
+  }
+  rtcDeviceDetected.store(true);
+
+  time_t rtcEpoch = 0;
+  if (readDs3231Utc(rtcEpoch)) {
+    struct timeval clockValue {};
+    clockValue.tv_sec = rtcEpoch;
+    if (settimeofday(&clockValue, nullptr) == 0) {
+      rtcClockValid.store(true);
+      logMessage(LOG_INFO, "System clock initialized from battery-backed DS3231");
+    } else {
+      logMessage(LOG_ERROR, "Could not initialize system time from DS3231");
+    }
+  } else {
+    logMessage(LOG_WARN, "DS3231 time invalid; waiting for a valid network clock");
+  }
+  rtcLastWriteAttemptAt = millis();
+}
+
+void serviceDs3231Time() {
+  if (!rtcDeviceDetected.load()) return;
+  const uint32_t now = millis();
+  const bool networkTimeSynced = networkTimeSyncPending.exchange(false);
+  if (!networkTimeSynced &&
+      (rtcClockValid.load() ||
+       static_cast<uint32_t>(now - rtcLastWriteAttemptAt) <
+           RTC_RETRY_INTERVAL_MS)) {
+    return;
+  }
+  rtcLastWriteAttemptAt = now;
+
+  const time_t systemEpoch = time(nullptr);
+  if (!validEpoch(systemEpoch)) return;
+  if (writeDs3231Utc(systemEpoch)) {
+    rtcClockValid.store(true);
+  } else {
+    rtcClockValid.store(false);
+    logMessage(LOG_WARN, "Could not update DS3231 from the system clock");
+  }
+}
+#else
+void beginDs3231() {}
+void serviceDs3231Time() {}
+#endif
 
 bool validTelegramToken(const char *text) {
   if (text[0] == '\0') return false;
@@ -400,6 +619,27 @@ bool getPauseActiveSnapshot() {
   const bool active = pauseActive;
   portEXIT_CRITICAL(&stateMux);
   return active;
+}
+
+enum class DurationUpdateResult : uint8_t {
+  UPDATED,
+  INVALID,
+  ACTIVE_PAUSE,
+  BUSY,
+  STORAGE_ERROR
+};
+
+DurationUpdateResult updateConfiguredDurationMinutes(uint32_t minutes) {
+  if (minutes < 1 || minutes > 71582) return DurationUpdateResult::INVALID;
+  AdminSettingsUpdateGuard updateGuard;
+  if (!updateGuard.acquired()) return DurationUpdateResult::BUSY;
+  if (getPauseActiveSnapshot()) return DurationUpdateResult::ACTIVE_PAUSE;
+
+  AdminSettings next = adminSettings;
+  next.pauseDurationSeconds = minutes * 60U;
+  if (!saveAdminSettings(next)) return DurationUpdateResult::STORAGE_ERROR;
+  configuredPauseDurationSeconds.store(next.pauseDurationSeconds);
+  return DurationUpdateResult::UPDATED;
 }
 
 void writeRelay(bool on) {
@@ -515,6 +755,10 @@ void formatStatusText(char *buffer, size_t capacity) {
   }
   char clockText[40];
   getLocalClock(clockText, sizeof(clockText));
+  const char *rtcState =
+      !rtcDeviceDetected.load() ? "not detected"
+      : rtcClockValid.load() ? "battery-backed clock ready"
+                             : "waiting for valid time";
   char lastAction[72];
   uint32_t lastActionAge = 0;
   getLastAction(lastAction, sizeof(lastAction), &lastActionAge);
@@ -531,25 +775,42 @@ void formatStatusText(char *buffer, size_t capacity) {
            "Relay: %s\nPause: %s\nRemaining: %lu:%02lu\n"
            "Configured duration: %lu min\nRetrigger: %s\n"
            "Wi-Fi: %s (IP %s)\nRainMaker cloud: %s\nTelegram API: %s\n"
-           "Clock: %s\nLast action: %s (%lu sec ago)\n"
-           "GPIO: relay %u, trigger %u, LED %u\nPersistence: %s",
+           "Clock: %s\nRTC: %s\nTimezone: %s\nNTP: %s, %s, %s\n"
+           "Last action: %s (%lu sec ago)\n"
+           "Relay GPIO: %u (%s); trigger GPIO: %u (debounce %u ms)\n"
+           "LED GPIO: %u (%s, blink %u ms)\n"
+           "Web: %s on port %u\nPersistence: %s (save every %lu sec)",
            active ? "OFF" : "ON", active ? "active" : "inactive",
            static_cast<unsigned long>(remaining / 60U),
            static_cast<unsigned long>(remaining % 60U),
-           static_cast<unsigned long>((adminSettings.pauseDurationSeconds + 59U) / 60U),
+           static_cast<unsigned long>(
+               (configuredPauseDurationSeconds.load() + 59U) / 60U),
            adminSettings.retriggerPolicy == RETRIGGER_RESTART ? "restart" : "ignore",
            wifiOnline ? "connected" : "disconnected", ip, rainmakerState,
-           telegramState, clockText, lastAction,
+           telegramState, clockText, rtcState, adminSettings.timezone,
+           adminSettings.ntpServers[0], adminSettings.ntpServers[1],
+           adminSettings.ntpServers[2], lastAction,
            static_cast<unsigned long>(lastActionAge),
            static_cast<unsigned>(adminSettings.relayPin),
+           adminSettings.relayActiveLow ? "active-low" : "active-high",
            static_cast<unsigned>(adminSettings.triggerPin),
+           static_cast<unsigned>(adminSettings.buttonDebounceMs),
            static_cast<unsigned>(adminSettings.statusLedPin),
-           adminSettings.persistPause ? "enabled" : "disabled");
+           adminSettings.statusLedActiveLow ? "active-low" : "active-high",
+           static_cast<unsigned>(adminSettings.statusLedBlinkMs),
+           ENABLE_WEB ? "enabled" : "disabled", adminSettings.webPort,
+           adminSettings.persistPause ? "enabled" : "disabled",
+           static_cast<unsigned long>(adminSettings.persistIntervalMs / 1000U));
 }
 
 void startPause(TriggerSource source = TriggerSource::WEB) {
   const uint32_t now = millis();
   portENTER_CRITICAL(&stateMux);
+  if (adminSettingsUpdatePending.load()) {
+    portEXIT_CRITICAL(&stateMux);
+    logMessage(LOG_WARN, "Pause trigger ignored while admin settings are applying");
+    return;
+  }
   if (pauseActive && adminSettings.retriggerPolicy == RETRIGGER_IGNORE) {
     portEXIT_CRITICAL(&stateMux);
     logMessage(LOG_INFO, "Pause already active; retrigger ignored");
@@ -558,7 +819,7 @@ void startPause(TriggerSource source = TriggerSource::WEB) {
   const bool wasActive = pauseActive;
   pauseActive = true;
   pauseStartedAt = now;
-  pauseDurationMs = adminSettings.pauseDurationSeconds * 1000UL;
+  pauseDurationMs = configuredPauseDurationSeconds.load() * 1000UL;
   persistencePending = true;
   restoreNeedsTimeCorrection = false;
   updateLastAction(source, wasActive ? ActionKind::PAUSE_RESTARTED
@@ -681,15 +942,17 @@ void restorePauseState() {
         restoredEndEpoch > static_cast<uint64_t>(now)
             ? restoredEndEpoch - static_cast<uint64_t>(now)
             : 0;
-    remaining = remainingFromClock > adminSettings.pauseDurationSeconds
-                    ? adminSettings.pauseDurationSeconds
+    const uint32_t configuredDuration = configuredPauseDurationSeconds.load();
+    remaining = remainingFromClock > configuredDuration
+                    ? configuredDuration
                     : static_cast<uint32_t>(remainingFromClock);
   } else if (hasValidEndEpoch) {
     restoreNeedsTimeCorrection = true;
   }
 
-  if (remaining > adminSettings.pauseDurationSeconds) {
-    remaining = adminSettings.pauseDurationSeconds;
+  const uint32_t configuredDuration = configuredPauseDurationSeconds.load();
+  if (remaining > configuredDuration) {
+    remaining = configuredDuration;
   }
   if (remaining == 0) {
     const size_t activeBytes = preferences.putBool("active", false);
@@ -726,9 +989,10 @@ void serviceRestoreTimeCorrection() {
   const uint64_t epochNow = static_cast<uint64_t>(now);
   const uint64_t remainingFromClock =
       restoredEndEpoch > epochNow ? restoredEndEpoch - epochNow : 0;
+  const uint32_t configuredDuration = configuredPauseDurationSeconds.load();
   const uint32_t remaining =
-      remainingFromClock > adminSettings.pauseDurationSeconds
-          ? adminSettings.pauseDurationSeconds
+      remainingFromClock > configuredDuration
+          ? configuredDuration
           : static_cast<uint32_t>(remainingFromClock);
   bool expired = false;
   bool corrected = false;
@@ -799,6 +1063,8 @@ body:before,body:after{content:"";position:fixed;z-index:-1;border:1px solid rgb
 body:before{width:360px;height:360px;right:-170px;top:15%;box-shadow:0 0 0 32px rgba(80,205,202,.025),0 0 0 72px rgba(80,205,202,.02)}
 body:after{width:220px;height:220px;left:-125px;bottom:8%;box-shadow:0 0 0 32px rgba(80,205,202,.025),0 0 0 72px rgba(80,205,202,.02)}
 .shell{width:min(100%,720px);margin:0 auto}
+.skip-link{position:absolute;z-index:10;top:-60px;left:12px;padding:10px 14px;border-radius:10px;background:var(--aqua);color:#06212b;font-weight:750}
+.skip-link:focus-visible{top:12px;outline:3px solid #fff;outline-offset:3px}
 .topbar{display:flex;align-items:center;justify-content:space-between;margin-bottom:58px}
 .brand{display:flex;align-items:center;gap:12px;font-size:17px;font-weight:750;letter-spacing:.02em}
 .brand-mark{display:grid;place-items:center;width:38px;height:38px;border:1px solid rgba(99,241,208,.28);border-radius:13px;background:linear-gradient(145deg,rgba(99,241,208,.2),rgba(72,185,232,.08));color:var(--aqua)}
@@ -807,7 +1073,7 @@ body:after{width:220px;height:220px;left:-125px;bottom:8%;box-shadow:0 0 0 32px 
 .intro{margin-bottom:26px}
 .eyebrow{display:flex;align-items:center;gap:9px;color:var(--aqua);font-size:11px;font-weight:750;letter-spacing:.18em;text-transform:uppercase}
 .eyebrow:before{content:"";width:20px;height:1px;background:var(--aqua)}
-h1{max-width:560px;margin:12px 0 10px;font-size:clamp(34px,7vw,54px);line-height:1.04;letter-spacing:-.045em}
+h1{max-width:560px;margin:12px 0 10px;font-size:clamp(34px,7vw,54px);line-height:1.04;letter-spacing:-.045em;text-wrap:balance}
 h1 span{color:var(--aqua)}
 .intro p{max-width:490px;margin:0;color:var(--muted);font-size:15px}
 .card{position:relative;overflow:hidden;padding:clamp(20px,5vw,34px);border:1px solid var(--line);border-radius:24px;background:linear-gradient(145deg,rgba(18,57,73,.93),var(--panel));box-shadow:0 24px 70px rgba(0,0,0,.28),inset 0 1px rgba(255,255,255,.045)}
@@ -827,7 +1093,7 @@ h1 span{color:var(--aqua)}
 .countdown{margin:5px 0 0;font-variant-numeric:tabular-nums;font-size:clamp(54px,13vw,78px);font-weight:730;line-height:1.15;letter-spacing:.035em;text-shadow:0 0 35px rgba(72,185,232,.2)}
 .timer-caption{min-height:21px;color:var(--muted);font-size:13px}
 .actions{display:grid;grid-template-columns:1.3fr 1fr;gap:12px}
-button{min-height:52px;padding:12px 16px;border:1px solid transparent;border-radius:14px;font:inherit;font-weight:750;cursor:pointer;transition:transform .15s,filter .15s,border-color .15s}
+button{min-height:52px;padding:12px 16px;border:1px solid transparent;border-radius:14px;font:inherit;font-weight:750;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:rgba(99,241,208,.18);transition:transform .15s,filter .15s,border-color .15s}
 button:hover:not(:disabled){transform:translateY(-1px);filter:brightness(1.08)}
 button:focus-visible{outline:3px solid rgba(99,241,208,.6);outline-offset:3px}
 .pause-button{color:#06212b;background:linear-gradient(110deg,#71f1d0,#64d9e8);box-shadow:0 8px 24px rgba(68,211,198,.16)}
@@ -854,24 +1120,29 @@ button:disabled{opacity:.42;cursor:not-allowed}
 .admin-field input:focus-visible,.admin-field select:focus-visible,.admin-field textarea:focus-visible{outline:3px solid rgba(99,241,208,.45);outline-offset:2px}
 .admin-check{display:flex;align-items:flex-start;gap:10px;min-height:44px;color:#d4e9ed;font-size:13px}
 .admin-check input{width:20px;height:20px;flex:none;margin:1px 0;accent-color:#63f1d0}
+.admin-check input:focus-visible{outline:3px solid rgba(99,241,208,.6);outline-offset:3px}
 .admin-hint{color:#8eafb9;font-size:11px}
 .security-warning{margin:14px 0;padding:12px;border:1px solid rgba(255,187,105,.34);border-radius:11px;background:rgba(255,187,105,.06);color:#ffd39e;font-size:12px}
 .admin-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:18px}
 .admin-message{min-height:22px;margin-top:12px;color:#a8cad3;font-size:13px}
-.save-button{color:#06212b;background:linear-gradient(110deg,#71f1d0,#64d9e8)}
+.save-button{display:inline-flex;align-items:center;justify-content:center;color:#06212b;background:linear-gradient(110deg,#71f1d0,#64d9e8)}
+.spinner{display:inline-block;width:15px;height:15px;margin-right:8px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin .8s linear infinite}
+.spinner[hidden]{display:none}
+@keyframes spin{to{transform:rotate(360deg)}}
 .reset-button{color:#ffd39e;border-color:rgba(255,187,105,.3);background:rgba(255,187,105,.06)}
 footer{margin-top:24px;color:#799ba8;font-size:11px;text-align:center}
 @media(max-width:600px){body{padding:22px 14px}.topbar{margin-bottom:42px}.local-tag{font-size:9px;padding:6px 8px}.actions{grid-template-columns:1fr}.timer{padding:29px 0 24px}.admin-grid{grid-template-columns:1fr}.admin-field.wide{grid-column:auto}.health-grid{grid-template-columns:1fr 1fr}.admin-body{padding:0 14px 16px}}
-@media(prefers-reduced-motion:reduce){*,*:before,*:after{scroll-behavior:auto!important;transition:none!important}}
+@media(prefers-reduced-motion:reduce){*,*:before,*:after{scroll-behavior:auto!important;transition:none!important}.spinner{animation:none;border-right-color:currentColor}}
 </style>
 </head>
 <body>
 <div class="shell">
+<a class="skip-link" href="#main-content">Skip to content</a>
 <header class="topbar">
 <div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M3 13c3.2-5.3 6.7-5.3 10 0s6.8 5.3 8 0M3 18c3.2-5.3 6.7-5.3 10 0s6.8 5.3 8 0" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>AquaPause</div>
 <span class="local-tag">ESP32 · LOCAL CONTROL</span>
 </header>
-<main>
+<main id="main-content">
 <section class="intro">
 <div class="eyebrow">Aquarium controller</div>
 <h1>A little pause.<br><span>Right on time.</span></h1>
@@ -883,14 +1154,16 @@ footer{margin-top:24px;color:#799ba8;font-size:11px;text-align:center}
 <div id="wifiBadge" class="wifi"><span class="wifi-dot" aria-hidden="true"></span><span id="wifiStatus">Checking Wi-Fi</span></div>
 </div>
 <div class="timer"><div class="timer-label">TIME REMAINING</div><div id="remaining" class="countdown" role="timer" aria-live="off">--:--</div><div id="timerCaption" class="timer-caption">Connecting to your controller…</div></div>
-<div class="health-grid" aria-label="Device health">
+<section class="health-grid" aria-label="Device health">
 <div class="health-item"><span class="health-label">RainMaker cloud</span><span id="rainmakerStatus" class="health-value">Checking…</span></div>
 <div class="health-item"><span class="health-label">Telegram bot</span><span id="telegramStatus" class="health-value">Checking…</span></div>
+<div class="health-item"><span class="health-label">Device IP</span><span id="ipAddress" class="health-value">Checking…</span></div>
 <div class="health-item"><span class="health-label">Device clock</span><span id="clockStatus" class="health-value">Checking…</span></div>
+<div class="health-item"><span class="health-label">Battery RTC</span><span id="rtcStatus" class="health-value">Checking…</span></div>
 <div class="health-item"><span class="health-label">Last action</span><span id="lastAction" class="health-value">Checking…</span></div>
 <div class="health-item"><span class="health-label">Configuration</span><span id="configStatus" class="health-value">Checking…</span></div>
 <div class="health-item"><span class="health-label">Uptime</span><span id="uptime" class="health-value">Checking…</span></div>
-</div>
+</section>
 <div class="actions">
 <button id="pauseButton" class="pause-button" type="button" onclick="act('/api/pause')">Start pause</button>
 <button id="cancelButton" class="cancel-button" type="button" onclick="act('/api/cancel')" disabled>Cancel pause</button>
@@ -901,40 +1174,40 @@ footer{margin-top:24px;color:#799ba8;font-size:11px;text-align:center}
 <summary>Administrator settings</summary>
 <div class="admin-body">
 <p class="admin-intro">Changes are saved in NVS and applied after an automatic reboot. Blank credential fields keep their saved values. Secrets are never sent back to this page.</p>
-<form id="settingsForm">
+<form id="settingsForm" aria-label="Administrator settings">
 <div class="admin-grid">
-<div class="admin-field"><label for="durationMinutes">Pause duration (minutes)</label><input id="durationMinutes" name="durationMinutes" type="number" min="1" max="71582" required></div>
+<div class="admin-field"><label for="durationMinutes">Pause duration (minutes)</label><input id="durationMinutes" name="durationMinutes" type="number" min="1" max="71582" autocomplete="off" required></div>
 <div class="admin-field"><label for="retriggerPolicy">Re-trigger behavior</label><select id="retriggerPolicy" name="retriggerPolicy"><option value="restart">Restart the full pause</option><option value="ignore">Ignore while paused</option></select></div>
-<div class="admin-field"><label for="relayPin">Relay GPIO</label><select id="relayPin" name="relayPin"></select></div>
+<div class="admin-field"><label for="relayPin">Relay GPIO</label><select id="relayPin" name="relayPin" autocomplete="off"></select></div>
 <div class="admin-field"><label for="relayActiveLow">Relay active level</label><select id="relayActiveLow" name="relayActiveLow"><option value="true">Active-low</option><option value="false">Active-high</option></select></div>
-<div class="admin-field"><label for="triggerPin">Trigger input GPIO</label><select id="triggerPin" name="triggerPin"></select></div>
-<div class="admin-field"><label for="buttonDebounceMs">Button debounce (ms)</label><input id="buttonDebounceMs" type="number" min="10" max="500" required></div>
-<div class="admin-field"><label for="statusLedPin">Status LED GPIO</label><select id="statusLedPin" name="statusLedPin"></select></div>
+<div class="admin-field"><label for="triggerPin">Trigger input GPIO</label><select id="triggerPin" name="triggerPin" autocomplete="off"></select></div>
+<div class="admin-field"><label for="buttonDebounceMs">Button debounce (ms)</label><input id="buttonDebounceMs" name="buttonDebounceMs" type="number" min="10" max="500" autocomplete="off" required></div>
+<div class="admin-field"><label for="statusLedPin">Status LED GPIO</label><select id="statusLedPin" name="statusLedPin" autocomplete="off"></select></div>
 <div class="admin-field"><label for="statusLedActiveLow">LED active level</label><select id="statusLedActiveLow" name="statusLedActiveLow"><option value="false">Active-high</option><option value="true">Active-low</option></select></div>
-<div class="admin-field"><label for="statusLedBlinkMs">LED blink interval (ms)</label><input id="statusLedBlinkMs" type="number" min="100" max="5000" required></div>
-<div class="admin-field"><label for="webPort">Web port</label><input id="webPort" type="number" min="1" max="65535" required></div>
-<label class="admin-check wide"><input id="persistPause" type="checkbox"><span>Resume pause after reboot when time data permits</span></label>
-<div class="admin-field"><label for="persistIntervalSeconds">NVS save interval (seconds)</label><input id="persistIntervalSeconds" type="number" min="10" max="600" required></div>
-<div class="admin-field"><label for="timezone">POSIX time zone</label><input id="timezone" type="text" maxlength="39" required></div>
-<div class="admin-field"><label for="ntp1">NTP server 1</label><input id="ntp1" type="text" maxlength="63" required></div>
-<div class="admin-field"><label for="ntp2">NTP server 2</label><input id="ntp2" type="text" maxlength="63" required></div>
-<div class="admin-field"><label for="ntp3">NTP server 3</label><input id="ntp3" type="text" maxlength="63" required></div>
-<div class="admin-field"><label for="rainmakerService">RainMaker provisioning name</label><input id="rainmakerService" type="text" maxlength="31" required></div>
-<div class="admin-field"><label for="rainmakerPop">New RainMaker proof-of-possession</label><input id="rainmakerPop" type="password" maxlength="23" autocomplete="new-password" placeholder="Saved; blank keeps current"></div>
-<label class="admin-check wide"><input id="enableRainmaker" type="checkbox"><span>Start RainMaker (firmware must include it)</span></label>
-<label class="admin-check wide"><input id="enableTelegram" type="checkbox"><span>Start Telegram (firmware must include it)</span></label>
-<label class="admin-check wide"><input id="wifiOverride" type="checkbox"><span>Use custom Wi-Fi credentials instead of RainMaker provisioning</span></label>
-<div class="admin-field"><label for="wifiSsid">New Wi-Fi SSID</label><input id="wifiSsid" type="text" maxlength="32" autocomplete="off" placeholder="Saved; enter with password to replace"></div>
-<div class="admin-field"><label for="wifiPassword">New Wi-Fi password</label><input id="wifiPassword" type="password" maxlength="64" autocomplete="new-password" placeholder="Saved; blank keeps current"></div>
-<div class="admin-field"><label for="webUsername">New web username</label><input id="webUsername" type="text" maxlength="39" autocomplete="username" placeholder="Saved; blank keeps current"></div>
-<div class="admin-field"><label for="webPassword">New web password</label><input id="webPassword" type="password" maxlength="95" autocomplete="new-password" placeholder="Saved; blank keeps current"></div>
-<div class="admin-field wide"><label for="telegramToken">New Telegram bot token</label><input id="telegramToken" type="password" maxlength="95" autocomplete="new-password" placeholder="Saved; blank keeps current"></div>
-<div class="admin-field wide"><label for="telegramChatIds">New allowed Telegram chat IDs</label><textarea id="telegramChatIds" maxlength="255" placeholder="Comma-separated IDs; saved list is never returned"></textarea></div>
-<label class="admin-check"><input id="clearTelegramToken" type="checkbox"><span>Clear Telegram bot token</span></label>
-<label class="admin-check"><input id="clearTelegramChatIds" type="checkbox"><span>Clear Telegram allowlist</span></label>
+<div class="admin-field"><label for="statusLedBlinkMs">LED blink interval (ms)</label><input id="statusLedBlinkMs" name="statusLedBlinkMs" type="number" min="100" max="5000" autocomplete="off" required></div>
+<div class="admin-field"><label for="webPort">Web port</label><input id="webPort" name="webPort" type="number" min="1" max="65535" autocomplete="off" required></div>
+<label class="admin-check wide"><input id="persistPause" name="persistPause" type="checkbox" autocomplete="off"><span>Resume pause after reboot when time data permits</span></label>
+<div class="admin-field"><label for="persistIntervalSeconds">NVS save interval (seconds)</label><input id="persistIntervalSeconds" name="persistIntervalSeconds" type="number" min="10" max="600" autocomplete="off" required></div>
+<div class="admin-field"><label for="timezone">POSIX time zone</label><input id="timezone" name="timezone" type="text" maxlength="39" autocomplete="off" spellcheck="false" required></div>
+<div class="admin-field"><label for="ntp1">NTP server 1</label><input id="ntp1" name="ntp1" type="text" maxlength="63" autocomplete="off" spellcheck="false" required></div>
+<div class="admin-field"><label for="ntp2">NTP server 2</label><input id="ntp2" name="ntp2" type="text" maxlength="63" autocomplete="off" spellcheck="false" required></div>
+<div class="admin-field"><label for="ntp3">NTP server 3</label><input id="ntp3" name="ntp3" type="text" maxlength="63" autocomplete="off" spellcheck="false" required></div>
+<div class="admin-field"><label for="rainmakerService">RainMaker provisioning name</label><input id="rainmakerService" name="rainmakerService" type="text" maxlength="31" autocomplete="off" spellcheck="false" required></div>
+<div class="admin-field"><label for="rainmakerPop">New RainMaker proof-of-possession</label><input id="rainmakerPop" name="rainmakerPop" type="password" maxlength="23" autocomplete="new-password" spellcheck="false" placeholder="Saved; blank keeps current"></div>
+<label class="admin-check wide"><input id="enableRainmaker" name="enableRainmaker" type="checkbox" autocomplete="off"><span>Start RainMaker (firmware must include it)</span></label>
+<label class="admin-check wide"><input id="enableTelegram" name="enableTelegram" type="checkbox" autocomplete="off"><span>Start Telegram (firmware must include it)</span></label>
+<label class="admin-check wide"><input id="wifiOverride" name="wifiOverride" type="checkbox" autocomplete="off"><span>Use custom Wi-Fi credentials instead of RainMaker provisioning</span></label>
+<div class="admin-field"><label for="wifiSsid">New Wi-Fi SSID</label><input id="wifiSsid" name="wifiSsid" type="text" maxlength="32" autocomplete="off" spellcheck="false" placeholder="Saved; enter with password to replace"></div>
+<div class="admin-field"><label for="wifiPassword">New Wi-Fi password</label><input id="wifiPassword" name="wifiPassword" type="password" maxlength="64" autocomplete="new-password" spellcheck="false" placeholder="Saved; blank keeps current"></div>
+<div class="admin-field"><label for="webUsername">New web username</label><input id="webUsername" name="webUsername" type="text" maxlength="39" autocomplete="username" spellcheck="false" placeholder="Saved; blank keeps current"></div>
+<div class="admin-field"><label for="webPassword">New web password</label><input id="webPassword" name="webPassword" type="password" maxlength="95" autocomplete="new-password" spellcheck="false" placeholder="Saved; blank keeps current"></div>
+<div class="admin-field wide"><label for="telegramToken">New Telegram bot token</label><input id="telegramToken" name="telegramToken" type="password" maxlength="95" autocomplete="new-password" spellcheck="false" placeholder="Saved; blank keeps current"></div>
+<div class="admin-field wide"><label for="telegramChatIds">New allowed Telegram chat IDs</label><textarea id="telegramChatIds" name="telegramChatIds" maxlength="255" autocomplete="off" spellcheck="false" placeholder="Comma-separated IDs; saved list is never returned"></textarea></div>
+<label class="admin-check"><input id="clearTelegramToken" name="clearTelegramToken" type="checkbox" autocomplete="off"><span>Clear Telegram bot token</span></label>
+<label class="admin-check"><input id="clearTelegramChatIds" name="clearTelegramChatIds" type="checkbox" autocomplete="off"><span>Clear Telegram allowlist</span></label>
 </div>
 <div class="security-warning"><strong>HTTP security warning:</strong> this admin page is not encrypted. Passwords and tokens are hidden from status responses but are sent unencrypted when changed. Use only on a trusted private LAN; never use public/guest Wi-Fi or expose this port to the internet.</div>
-<div class="admin-actions"><button class="save-button" type="submit">Save settings and reboot</button><button id="resetSettings" class="reset-button" type="button">Restore compiled defaults</button></div>
+<div class="admin-actions"><button class="save-button" type="submit"><span id="saveSpinner" class="spinner" aria-hidden="true" hidden></span><span id="saveLabel">Save settings and reboot</span></button><button id="resetSettings" class="reset-button" type="button">Restore compiled defaults</button></div>
 <p id="adminMessage" class="admin-message" role="status" aria-live="polite"></p>
 </form>
 </div>
@@ -945,6 +1218,7 @@ footer{margin-top:24px;color:#799ba8;font-size:11px;text-align:center}
 </div>
 <script>
 const byId=id=>document.getElementById(id);
+let settingsDirty=false,settingsSubmitting=false;
 function formatTime(seconds){const m=Math.floor(seconds/60),s=seconds%60;return String(m).padStart(2,'0')+':'+String(s).padStart(2,'0');}
 function setValue(id,value){byId(id).value=value;}
 function fillPins(selectId,selected){const list=[4,13,14,16,17,18,19,21,22,23,25,26,27,32,33],select=byId(selectId);select.replaceChildren();for(const pin of list){const option=document.createElement('option');option.value=pin;option.textContent='GPIO '+pin;if(pin===selected)option.selected=true;select.appendChild(option);}}
@@ -958,13 +1232,18 @@ byId('relayCaption').textContent=active?'Relay output is OFF':'Normal operation'
 byId('relayLight').classList.toggle('paused',active);
 byId('remaining').textContent=formatTime(s.remainingSeconds);
 byId('timerCaption').textContent=active?'Relay returns ON when the timer ends':'Ready for a new pause';
-byId('pauseButton').textContent=active?'Restart pause · '+minutes+' min':'Pause for '+minutes+' min';
+byId('pauseButton').textContent=active
+?(s.retriggerPolicy==='restart'?'Restart pause · '+minutes+' min':'Pause already active')
+:'Pause for '+minutes+' min';
+byId('pauseButton').disabled=active&&s.retriggerPolicy==='ignore';
 byId('cancelButton').disabled=!active;
 byId('wifiStatus').textContent=s.wifiConnected?'Wi-Fi connected':'Wi-Fi offline';
 byId('wifiBadge').classList.toggle('offline',!s.wifiConnected);
 byId('rainmakerStatus').textContent=s.rainmakerEnabled?(s.rainmakerConnected?'Connected':'Offline'):'Disabled';
 byId('telegramStatus').textContent=s.telegramEnabled?(s.telegramOnline?'Connected':'Offline / not configured'):'Disabled';
+byId('ipAddress').textContent=s.wifiConnected?s.ip:'Not connected';
 byId('clockStatus').textContent=s.localTime;
+byId('rtcStatus').textContent=s.rtcDetected?(s.rtcTimeValid?'Ready':'Waiting for valid time'):'Not detected';
 byId('lastAction').textContent=s.lastAction+' · '+s.lastActionAgeSeconds+'s ago';
 byId('configStatus').textContent='GPIO '+s.relayPin+' / '+s.triggerPin+' / '+s.statusLedPin+' · '+s.retriggerPolicy;
 byId('uptime').textContent=formatUptime(s.uptimeSeconds);
@@ -995,11 +1274,15 @@ setValue('ntp1',s.ntp1);setValue('ntp2',s.ntp2);setValue('ntp3',s.ntp3);
 setValue('rainmakerService',s.rainmakerService);byId('enableRainmaker').checked=s.enableRainmaker;
 byId('enableRainmaker').disabled=!s.rainmakerAvailable;byId('enableTelegram').checked=s.enableTelegram;
 byId('enableTelegram').disabled=!s.telegramAvailable;byId('wifiOverride').checked=s.wifiOverride;
-byId('adminMessage').textContent='Saved credentials: Wi-Fi '+(s.wifiConfigured?'yes':'no')+', web login '+(s.webAuthConfigured?'yes':'no')+', Telegram '+(s.telegramConfigured?'yes':'no')+'.';
+byId('adminMessage').textContent='Configured: custom Wi-Fi '+(s.customWifiConfigured?'yes':'no')+', web login '+(s.webAuthConfigured?'yes':'no')+', Telegram '+(s.telegramConfigured?'yes':'no')+'.';
 }catch(e){byId('adminMessage').textContent='Could not load settings. Check the authenticated connection.';}
 }
 async function saveSettings(event){
-event.preventDefault();const n=id=>Number(byId(id).value),b=id=>byId(id).checked,v=id=>byId(id).value;
+event.preventDefault();if(!event.currentTarget.reportValidity())return;settingsSubmitting=true;
+const submitButton=byId('settingsForm').querySelector('button[type="submit"]');
+submitButton.disabled=true;submitButton.setAttribute('aria-busy','true');
+byId('saveSpinner').hidden=false;byId('saveLabel').textContent='Saving settings…';
+const n=id=>Number(byId(id).value),b=id=>byId(id).checked,v=id=>byId(id).value;
 const body={pauseDurationMinutes:n('durationMinutes'),retriggerPolicy:v('retriggerPolicy'),
 relayPin:n('relayPin'),triggerPin:n('triggerPin'),statusLedPin:n('statusLedPin'),
 relayActiveLow:v('relayActiveLow')==='true',statusLedActiveLow:v('statusLedActiveLow')==='true',
@@ -1015,15 +1298,21 @@ clearTelegramChatIds:b('clearTelegramChatIds')};
 byId('adminMessage').textContent='Saving settings…';
 try{const r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),cache:'no-store'});
 const result=await r.json();if(!r.ok)throw Error(result.error||r.status);
-byId('adminMessage').textContent='Settings saved. Device will reboot shortly; reconnect using the updated address or Wi-Fi.';
-}catch(e){byId('adminMessage').textContent=e.message||'Settings could not be saved.';}
+settingsDirty=false;byId('adminMessage').textContent='Settings saved. Device will reboot shortly; reconnect using the updated address or Wi-Fi.';
+}catch(e){settingsSubmitting=false;submitButton.disabled=false;submitButton.removeAttribute('aria-busy');
+byId('saveSpinner').hidden=true;byId('saveLabel').textContent='Save settings and reboot';
+byId('adminMessage').textContent=e.message||'Settings could not be saved.';}
 }
 async function resetSettings(){
 if(!confirm('Restore the firmware defaults and reboot? The currently active configuration will be replaced.'))return;
-try{const r=await fetch('/api/settings/reset',{method:'POST',cache:'no-store'});if(!r.ok)throw Error(r.status);byId('adminMessage').textContent='Defaults restored. Device rebooting…';}
-catch(e){byId('adminMessage').textContent='Could not restore defaults.';}
+settingsSubmitting=true;
+try{const r=await fetch('/api/settings/reset',{method:'POST',cache:'no-store'});if(!r.ok)throw Error(r.status);settingsDirty=false;byId('adminMessage').textContent='Defaults restored. Device rebooting…';}
+catch(e){settingsSubmitting=false;byId('adminMessage').textContent='Could not restore defaults.';}
 }
 byId('settingsForm').addEventListener('submit',saveSettings);
+byId('settingsForm').addEventListener('input',()=>settingsDirty=true);
+byId('settingsForm').addEventListener('change',()=>settingsDirty=true);
+window.addEventListener('beforeunload',event=>{if(settingsDirty&&!settingsSubmitting){event.preventDefault();event.returnValue='';}});
 byId('resetSettings').addEventListener('click',resetSettings);
 byId('adminPanel').addEventListener('toggle',event=>{if(event.target.open)loadAdminSettings();});
 refresh();setInterval(refresh,1000);
@@ -1121,7 +1410,7 @@ void handleWebStatus() {
   response["relay"] = active ? "OFF" : "ON";
   response["pauseActive"] = active;
   response["remainingSeconds"] = getRemainingSeconds();
-  response["durationSeconds"] = adminSettings.pauseDurationSeconds;
+  response["durationSeconds"] = configuredPauseDurationSeconds.load();
   response["retriggerPolicy"] =
       adminSettings.retriggerPolicy == RETRIGGER_RESTART ? "restart" : "ignore";
   response["wifiConnected"] = wifiOnline;
@@ -1131,6 +1420,8 @@ void handleWebStatus() {
   response["telegramEnabled"] = adminSettings.enableTelegram != 0;
   response["telegramOnline"] = telegramIsOnline();
   response["timeSynced"] = validEpoch(epoch);
+  response["rtcDetected"] = rtcDeviceDetected.load();
+  response["rtcTimeValid"] = rtcClockValid.load();
   response["localTime"] = clockText;
   response["lastAction"] = actionText;
   response["lastActionAgeSeconds"] = actionAge;
@@ -1153,7 +1444,7 @@ void handleWebStatus() {
 void handleAdminSettingsGet() {
   if (!authenticateWebClient()) return;
   StaticJsonDocument<1024> response;
-  response["pauseDurationSeconds"] = adminSettings.pauseDurationSeconds;
+  response["pauseDurationSeconds"] = configuredPauseDurationSeconds.load();
   response["retriggerPolicy"] =
       adminSettings.retriggerPolicy == RETRIGGER_RESTART ? "restart" : "ignore";
   response["relayPin"] = adminSettings.relayPin;
@@ -1174,7 +1465,7 @@ void handleAdminSettingsGet() {
   response["enableRainmaker"] = adminSettings.enableRainmaker != 0;
   response["enableTelegram"] = adminSettings.enableTelegram != 0;
   response["wifiOverride"] = adminSettings.wifiOverride != 0;
-  response["wifiConfigured"] = adminSettings.wifiOverride != 0;
+  response["customWifiConfigured"] = adminSettings.wifiOverride != 0;
   response["webAuthConfigured"] =
       adminSettings.webUsername[0] != '\0' && adminSettings.webPassword[0] != '\0';
   response["telegramConfigured"] =
@@ -1195,6 +1486,11 @@ void handleAdminSettingsGet() {
 
 void handleAdminSettingsPost() {
   if (!authenticateWebClient()) return;
+  AdminSettingsUpdateGuard updateGuard;
+  if (!updateGuard.acquired()) {
+    sendWebError(409, "another settings change is already applying");
+    return;
+  }
   if (getPauseActiveSnapshot()) {
     sendWebError(409, "cancel the active pause before changing settings");
     return;
@@ -1213,7 +1509,7 @@ void handleAdminSettingsPost() {
   }
   const JsonObjectConst body = request.as<JsonObjectConst>();
   AdminSettings next = adminSettings;
-  uint32_t value = (next.pauseDurationSeconds + 59U) / 60U;
+  uint32_t value = (configuredPauseDurationSeconds.load() + 59U) / 60U;
   if (!readOptionalNumber(body, "pauseDurationMinutes", 1, 71582, value)) {
     sendWebError(400, "pause duration must be from 1 to 71582 minutes");
     return;
@@ -1312,7 +1608,9 @@ void handleAdminSettingsPost() {
       !readOptionalText(body, "rainmakerService", next.rainmakerService,
                         sizeof(next.rainmakerService), false) ||
       !readOptionalText(body, "rainmakerPop", next.rainmakerPop,
-                        sizeof(next.rainmakerPop))) {
+                        sizeof(next.rainmakerPop)) ||
+      next.rainmakerService[0] == '\0' ||
+      strlen(next.rainmakerPop) < 8) {
     sendWebError(400, "invalid timezone, NTP server, or RainMaker setting");
     return;
   }
@@ -1380,6 +1678,10 @@ void handleAdminSettingsPost() {
     sendWebError(400, "Telegram token is too long");
     return;
   }
+  const bool telegramTokenChanged =
+      body.containsKey("telegramToken") &&
+      body["telegramToken"].is<const char *>() &&
+      body["telegramToken"].as<const char *>()[0] != '\0';
   clearSecret = 0;
   if (!readOptionalBool(body, "clearTelegramChatIds", clearSecret)) {
     sendWebError(400, "invalid allowlist-clear option");
@@ -1391,7 +1693,20 @@ void handleAdminSettingsPost() {
     sendWebError(400, "Telegram allowlist is too long");
     return;
   }
+  const bool telegramChatIdsChanged =
+      body.containsKey("telegramChatIds") &&
+      body["telegramChatIds"].is<const char *>() &&
+      body["telegramChatIds"].as<const char *>()[0] != '\0';
+  const bool telegramConfigurationChanged =
+      telegramTokenChanged || telegramChatIdsChanged ||
+      (body.containsKey("clearTelegramToken") &&
+       body["clearTelegramToken"].is<bool>() &&
+       body["clearTelegramToken"].as<bool>()) ||
+      (body.containsKey("clearTelegramChatIds") &&
+       body["clearTelegramChatIds"].is<bool>() &&
+       body["clearTelegramChatIds"].as<bool>());
   if (next.enableTelegram &&
+      (adminSettings.enableTelegram == 0 || telegramConfigurationChanged) &&
       (!validTelegramToken(next.telegramToken) ||
        !validTelegramChatIds(next.telegramChatIds))) {
     sendWebError(400, "Telegram needs a valid bot token and numeric chat allowlist");
@@ -1407,11 +1722,17 @@ void handleAdminSettingsPost() {
   webServer->send(202, "application/json",
                   "{\"saved\":true,\"restartRequired\":true}");
   logMessage(LOG_INFO, "Admin settings updated; scheduling reboot");
+  updateGuard.commit();
   requestDeviceRestart();
 }
 
 void handleAdminSettingsReset() {
   if (!authenticateWebClient()) return;
+  AdminSettingsUpdateGuard updateGuard;
+  if (!updateGuard.acquired()) {
+    sendWebError(409, "another settings change is already applying");
+    return;
+  }
   if (getPauseActiveSnapshot()) {
     sendWebError(409, "cancel the active pause before resetting settings");
     return;
@@ -1420,12 +1741,20 @@ void handleAdminSettingsReset() {
     sendWebError(500, "compiled defaults could not be restored");
     return;
   }
+  if (persistenceMutex == nullptr ||
+      xSemaphoreTake(persistenceMutex, portMAX_DELAY) != pdTRUE) {
+    sendWebError(500, "settings storage is busy");
+    return;
+  }
   preferences.remove("admin");
-  if (preferences.getBytesLength("admin") != 0) {
+  const bool removed = preferences.getBytesLength("admin") == 0;
+  xSemaphoreGive(persistenceMutex);
+  if (!removed) {
     sendWebError(500, "compiled defaults could not be restored");
     return;
   }
   webServer->send(202, "application/json", "{\"reset\":true,\"restartRequired\":true}");
+  updateGuard.commit();
   requestDeviceRestart();
 }
 
@@ -1489,7 +1818,31 @@ void rainmakerConnectionEvent(void *, esp_event_base_t eventBase,
 
 void rainmakerWriteCallback(Device *, Param *param, const param_val_t value,
                             void *, write_ctx_t *) {
-  if (strcmp(param->getParamName(), ESP_RMAKER_DEF_POWER_NAME) != 0) return;
+  const char *paramName = param->getParamName();
+  if (strcmp(paramName, "Configured Duration (min)") == 0) {
+    const DurationUpdateResult durationResult =
+        value.val.i > 0
+            ? updateConfiguredDurationMinutes(static_cast<uint32_t>(value.val.i))
+            : DurationUpdateResult::INVALID;
+    if (durationResult != DurationUpdateResult::UPDATED) {
+      logMessage(LOG_WARN, "RainMaker duration update rejected (%u)",
+                 static_cast<unsigned>(durationResult));
+    }
+    if (xSemaphoreTake(rainmakerParamMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+      logMessage(LOG_WARN, "RainMaker duration report mutex timed out");
+      return;
+    }
+    const int currentMinutes = static_cast<int>(
+        (configuredPauseDurationSeconds.load() + 59U) / 60U);
+    const esp_err_t result = param->updateAndReport(::value(currentMinutes));
+    xSemaphoreGive(rainmakerParamMutex);
+    if (result != ESP_OK) {
+      logMessage(LOG_WARN, "RainMaker duration report failed: %s",
+                 esp_err_to_name(result));
+    }
+    return;
+  }
+  if (strcmp(paramName, ESP_RMAKER_DEF_POWER_NAME) != 0) return;
   if (value.val.b) startPause(TriggerSource::RAINMAKER);
   else cancelPause(TriggerSource::RAINMAKER);
 
@@ -1525,7 +1878,12 @@ void rainmakerProvisioningEvent(arduino_event_t *event) {
         const String ip = WiFi.localIP().toString();
         logMessage(LOG_INFO, "Wi-Fi connected: %s", ip.c_str());
 #if ENABLE_WEB
-        logMessage(LOG_INFO, "Web UI: http://%s/", ip.c_str());
+        if (adminSettings.webPort == 80) {
+          logMessage(LOG_INFO, "Web UI: http://%s/", ip.c_str());
+        } else {
+          logMessage(LOG_INFO, "Web UI: http://%s:%u/", ip.c_str(),
+                     adminSettings.webPort);
+        }
 #endif
       }
       break;
@@ -1556,14 +1914,21 @@ void beginRainmaker() {
   }
   Param durationParam("Configured Duration (min)", "esp.param.value",
                       ::value(static_cast<int>(
-                          (adminSettings.pauseDurationSeconds + 59U) / 60U)),
-                      PROP_FLAG_READ);
+                          (configuredPauseDurationSeconds.load() + 59U) / 60U)),
+                      PROP_FLAG_READ | PROP_FLAG_WRITE);
+  if (durationParam.addBounds(::value(1), ::value(71582), ::value(1)) != ESP_OK) {
+    logMessage(LOG_ERROR, "Could not set RainMaker duration bounds");
+  }
   Param wifiParam("Wi-Fi Connected", "esp.param.value", ::value(false),
                   PROP_FLAG_READ);
   Param cloudParam("RainMaker Cloud", "esp.param.value", ::value(false),
                    PROP_FLAG_READ);
+  Param ipParam("Wi-Fi IP", "esp.param.value", ::value("unavailable"),
+                PROP_FLAG_READ);
   Param telegramParam("Telegram Online", "esp.param.value", ::value(false),
                       PROP_FLAG_READ);
+  Param persistenceParam("Pause Persistence", "esp.param.value", ::value(false),
+                         PROP_FLAG_READ);
   Param clockParam("Clock Synchronized", "esp.param.value", ::value(false),
                    PROP_FLAG_READ);
   Param localTimeParam("Local Time", "esp.param.value", ::value("not synchronized"),
@@ -1574,12 +1939,16 @@ void beginRainmaker() {
                     PROP_FLAG_READ);
   Param uptimeParam("Uptime (seconds)", "esp.param.value", ::value(0),
                     PROP_FLAG_READ);
+  Param rtcParam("Battery RTC Detected", "esp.param.value", ::value(false),
+                 PROP_FLAG_READ);
+  Param rtcTimeParam("Battery RTC Valid", "esp.param.value", ::value(false),
+                     PROP_FLAG_READ);
   Param retriggerParam("Re-trigger", "esp.param.value", ::value("restart"),
                        PROP_FLAG_READ);
-  Param *extraParams[] = {&durationParam, &wifiParam, &cloudParam,
-                          &telegramParam, &clockParam, &localTimeParam,
-                          &lastActionParam, &configParam, &uptimeParam,
-                          &retriggerParam};
+  Param *extraParams[] = {&durationParam, &wifiParam, &cloudParam, &ipParam,
+                          &telegramParam, &persistenceParam, &clockParam,
+                          &localTimeParam, &lastActionParam, &configParam,
+                          &uptimeParam, &rtcParam, &rtcTimeParam, &retriggerParam};
   for (Param *param : extraParams) {
     if (rainmakerSwitch->addParam(*param) != ESP_OK) {
       logMessage(LOG_ERROR, "Could not add RainMaker status parameter");
@@ -1588,8 +1957,13 @@ void beginRainmaker() {
   if (node.addDevice(*rainmakerSwitch) != ESP_OK) {
     logMessage(LOG_ERROR, "Could not add switch device to RainMaker node");
   }
-  esp_event_handler_register(RMAKER_COMMON_EVENT, ESP_EVENT_ANY_ID,
-                             rainmakerConnectionEvent, nullptr);
+  const esp_err_t eventResult =
+      esp_event_handler_register(RMAKER_COMMON_EVENT, ESP_EVENT_ANY_ID,
+                                 rainmakerConnectionEvent, nullptr);
+  if (eventResult != ESP_OK) {
+    logMessage(LOG_ERROR, "RainMaker connection status handler failed: %s",
+               esp_err_to_name(eventResult));
+  }
   const esp_err_t startResult = RMaker.start();
   if (startResult != ESP_OK) {
     logMessage(LOG_ERROR, "RainMaker start failed: %s", esp_err_to_name(startResult));
@@ -1670,15 +2044,19 @@ void serviceRainmakerReports() {
     snprintf(actionWithAge, sizeof(actionWithAge), "%s (%lu sec ago)", actionText,
              static_cast<unsigned long>(actionAge));
     const bool wifiOnline = WiFi.status() == WL_CONNECTED;
+    const String ip = wifiOnline ? WiFi.localIP().toString() : String("unavailable");
     const esp_err_t detailResults[] = {
         rainmakerSwitch->updateAndReportParam("Configured Duration (min)",
                                                static_cast<int>(
-                                                   (adminSettings.pauseDurationSeconds + 59U) / 60U)),
+                                                   (configuredPauseDurationSeconds.load() + 59U) / 60U)),
         rainmakerSwitch->updateAndReportParam("Wi-Fi Connected", wifiOnline),
         rainmakerSwitch->updateAndReportParam("RainMaker Cloud",
                                                rainmakerConnected.load()),
+        rainmakerSwitch->updateAndReportParam("Wi-Fi IP", ip.c_str()),
         rainmakerSwitch->updateAndReportParam("Telegram Online",
                                                telegramIsOnline()),
+        rainmakerSwitch->updateAndReportParam("Pause Persistence",
+                                               adminSettings.persistPause != 0),
         rainmakerSwitch->updateAndReportParam("Clock Synchronized",
                                                validEpoch(epoch)),
         rainmakerSwitch->updateAndReportParam("Local Time", clockText),
@@ -1686,6 +2064,10 @@ void serviceRainmakerReports() {
         rainmakerSwitch->updateAndReportParam("Configuration", configText),
         rainmakerSwitch->updateAndReportParam("Uptime (seconds)",
                                                static_cast<int>(millis() / 1000U)),
+        rainmakerSwitch->updateAndReportParam("Battery RTC Detected",
+                                               rtcDeviceDetected.load()),
+        rainmakerSwitch->updateAndReportParam("Battery RTC Valid",
+                                               rtcClockValid.load()),
         rainmakerSwitch->updateAndReportParam(
             "Re-trigger", adminSettings.retriggerPolicy == RETRIGGER_RESTART
                              ? "restart" : "ignore")};
@@ -1766,7 +2148,7 @@ void telegramSendKeyboard(const String &chatId, const char *text) {
 }
 
 void telegramSendStatus(const String &chatId) {
-  char response[768];
+  char response[896];
   formatStatusText(response, sizeof(response));
   telegramSendKeyboard(chatId, response);
 }
@@ -1780,19 +2162,57 @@ void telegramHandleMessage(const telegramMessage &message) {
   const String &text = message.text;
   if (text == "/start") {
     telegramSendKeyboard(message.chat_id,
-                         "Relay Pause is ready. Use /pause, /cancel, or /status.");
+                         "Relay Pause is ready. Use /pause, /cancel, /status, or /duration <minutes>.");
     telegramSendStatus(message.chat_id);
-  } else if (text == "/pause" || text == "Pause" ||
-             text.startsWith("/pause@")) {
-    startPause(TriggerSource::TELEGRAM);
-    telegramSendStatus(message.chat_id);
-  } else if (text == "/cancel" || text == "Cancel" ||
-             text.startsWith("/cancel@")) {
-    cancelPause(TriggerSource::TELEGRAM);
-    telegramSendStatus(message.chat_id);
-  } else if (text == "/status" || text == "Status" ||
-             text.startsWith("/status@")) {
-    telegramSendStatus(message.chat_id);
+  } else {
+    const int separator = text.indexOf(' ');
+    const String command =
+        separator < 0 ? text : text.substring(0, separator);
+    if (command == "/duration" || command.startsWith("/duration@")) {
+      String argument =
+          separator < 0 ? String() : text.substring(separator + 1);
+      argument.trim();
+      char *end = nullptr;
+      const unsigned long minutes =
+          strtoul(argument.c_str(), &end, 10);
+      if (argument.length() == 0 || end == argument.c_str() || *end != '\0' ||
+          minutes < 1 || minutes > 71582) {
+        telegramSendKeyboard(message.chat_id,
+                             "Use /duration <minutes> with a value from 1 to 71582.");
+        return;
+      }
+      const DurationUpdateResult result =
+          updateConfiguredDurationMinutes(static_cast<uint32_t>(minutes));
+      if (result == DurationUpdateResult::UPDATED) {
+        telegramSendKeyboard(
+            message.chat_id,
+            "Pause duration updated. This applies to the next pause.");
+        telegramSendStatus(message.chat_id);
+      } else if (result == DurationUpdateResult::ACTIVE_PAUSE) {
+        telegramSendKeyboard(message.chat_id,
+                             "Cancel the active pause first; this changes the next pause.");
+      } else if (result == DurationUpdateResult::BUSY) {
+        telegramSendKeyboard(message.chat_id,
+                             "Settings are applying. Please try again shortly.");
+      } else if (result == DurationUpdateResult::STORAGE_ERROR) {
+        telegramSendKeyboard(message.chat_id,
+                             "Could not save the duration to device storage.");
+      } else {
+        telegramSendKeyboard(message.chat_id,
+                             "Duration must be between 1 and 71582 minutes.");
+      }
+    } else if (text == "/pause" || text == "Pause" ||
+               command == "/pause" || command.startsWith("/pause@")) {
+      startPause(TriggerSource::TELEGRAM);
+      telegramSendStatus(message.chat_id);
+    } else if (text == "/cancel" || text == "Cancel" ||
+               command == "/cancel" || command.startsWith("/cancel@")) {
+      cancelPause(TriggerSource::TELEGRAM);
+      telegramSendStatus(message.chat_id);
+    } else if (text == "/status" || text == "Status" ||
+               command == "/status" || command.startsWith("/status@")) {
+      telegramSendStatus(message.chat_id);
+    }
   }
 }
 
@@ -1809,7 +2229,7 @@ void telegramTask(void *) {
       if (active) {
         char notification[96];
         const uint32_t minutes =
-            (adminSettings.pauseDurationSeconds + 59U) / 60U;
+            (configuredPauseDurationSeconds.load() + 59U) / 60U;
         snprintf(notification, sizeof(notification), "Relay paused for %lu min",
                  static_cast<unsigned long>(minutes));
         forEachAllowedChat([&](const char *chatId) {
@@ -1881,6 +2301,8 @@ uint32_t reconnectAttemptAt = 0;
 
 void configureNetworkTimeIfReady() {
   if (!timeConfigured && WiFi.status() == WL_CONNECTED) {
+    sntp_set_time_sync_notification_cb(
+        [](struct timeval *) { networkTimeSyncPending.store(true); });
     configTzTime(adminSettings.timezone, adminSettings.ntpServers[0],
                 adminSettings.ntpServers[1], adminSettings.ntpServers[2]);
     timeConfigured = true;
@@ -1925,7 +2347,7 @@ void reportStartupBanner() {
   logMessage(LOG_INFO, "----------------------------------------");
   logMessage(LOG_INFO, "ESP32 Relay Pause firmware");
   logMessage(LOG_INFO, "Pause duration: %lu seconds; retrigger: %s",
-             static_cast<unsigned long>(adminSettings.pauseDurationSeconds),
+             static_cast<unsigned long>(configuredPauseDurationSeconds.load()),
              adminSettings.retriggerPolicy == RETRIGGER_RESTART ? "RESTART" : "IGNORE");
   logMessage(LOG_INFO, "Web: %s | RainMaker: %s | Telegram: %s",
              ENABLE_WEB ? "enabled" : "disabled",
@@ -1978,18 +2400,21 @@ void setup() {
   }
   if (preferencesReady) {
     loadAdminSettings();
-    restorePauseState();
   } else {
     logMessage(LOG_ERROR, "Could not open NVS preferences; admin settings disabled");
   }
+  setenv("TZ", adminSettings.timezone, 1);
+  tzset();
+  beginDs3231();
+  if (preferencesReady) restorePauseState();
   reportStartupBanner();
 
   pinMode(adminSettings.triggerPin, INPUT_PULLUP);
   rawButtonHigh = stableButtonHigh = digitalRead(adminSettings.triggerPin) != LOW;
   buttonChangedAt = millis();
 
-  const bool relayOutputHigh =
-      !getPauseActiveSnapshot() != (adminSettings.relayActiveLow != 0);
+  const bool relayOn = !getPauseActiveSnapshot();
+  const bool relayOutputHigh = relayOn != (adminSettings.relayActiveLow != 0);
   digitalWrite(adminSettings.relayPin, relayOutputHigh ? HIGH : LOW);
   pinMode(adminSettings.relayPin, OUTPUT);
   writeRelay(!getPauseActiveSnapshot());
@@ -2023,7 +2448,9 @@ void setup() {
   } else
 #endif
   {
+#if ENABLE_RAINMAKER
     provisioningActive.store(false);
+#endif
   WiFi.onEvent(networkEvent);
   WiFi.mode(WIFI_STA);
     if (adminSettings.wifiOverride) {
@@ -2041,6 +2468,7 @@ void setup() {
 void loop() {
   serviceTriggerButton();
   servicePauseTimer();
+  serviceDs3231Time();
   serviceRestoreTimeCorrection();
   serviceWifiReconnect();
   servicePersistence();
@@ -2058,4 +2486,3 @@ void loop() {
   }
   yield();
 }
-                                         

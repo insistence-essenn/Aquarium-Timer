@@ -4,8 +4,8 @@ An aquarium automation project for an ESP32 timed relay pause, built with
 PlatformIO. A local `millis()` state machine turns the relay OFF for a
 configurable interval and then returns it ON, independent of Wi-Fi or cloud
 availability. Control and monitoring are available from an accessible
-mobile/laptop web dashboard, the ESP RainMaker app, Telegram, and a physical
-button.
+mobile/laptop web dashboard, the ESP RainMaker app, and a physical button.
+Optional Telegram support is disabled in the default build.
 
 This repository is useful for searches such as **ESP32 aquarium timer**,
 **ESP32 timed relay**, **relay pause controller**, **ESP RainMaker switch**,
@@ -20,16 +20,19 @@ Suggested GitHub topics: `esp32`, `aquarium`, `relay`, `esp-rainmaker`,
   recovery, never for the running countdown.
 - Responsive aquarium-themed web dashboard and authenticated administrator
   settings panel.
-- Shared status and control state across the web server, RainMaker, and
-  Telegram, including connection health and the last trigger source.
-- RainMaker SoftAP provisioning, allowlisted Telegram commands, and a
-  debounced physical input.
+- Shared status and control state across the web server and RainMaker,
+  including connection health and the last trigger source.
+- RainMaker Classic starts after Wi-Fi and a valid system clock are available;
+  its identity is loaded from the local secrets file.
+- Optional Telegram commands are allowlisted but disabled by default to
+  preserve ESP32 memory and CPU time.
 - Runtime configuration is validated and persisted in NVS; most operational
   changes apply after a reboot without reflashing.
 - Optional battery-backed DS3231 RTC preserves wall-clock time through Wi-Fi
   loss and power outages, allowing accurate pause recovery after reboot.
-- Pause duration can be changed through web administration, Telegram
-  `/duration <minutes>`, or the writable RainMaker duration parameter.
+- Pause duration can be changed through web administration or the writable
+  RainMaker parameter; Telegram `/duration <minutes>` is available only when
+  Telegram is explicitly compiled in.
 
 ## Contents
 
@@ -37,7 +40,7 @@ Suggested GitHub topics: `esp32`, `aquarium`, `relay`, `esp-rainmaker`,
 - [PlatformIO build and upload](#platformio-target-and-dependencies)
 - [Wiring and safety](#wiring)
 - [Web dashboard and administrator settings](#web-interface)
-- [RainMaker provisioning](#esp-rainmaker-provisioning)
+- [ESP RainMaker Classic](#esp-rainmaker-classic)
 - [Telegram setup](#telegram-bot)
 - [Timekeeping and recovery](#timekeeping-and-reboot-fallback)
 - [Testing and troubleshooting](#test-checklist)
@@ -69,9 +72,11 @@ returns ON. Every interface uses the same pause state machine.
   this module, the running `millis()` timer still works offline, but an outage
   during power loss cannot be measured exactly unless network time is available
   at reboot.
-- RainMaker SoftAP provisioning is enabled by default. With it enabled, supply
-  Wi-Fi credentials through the RainMaker mobile app; `WIFI_SSID` and
-  `WIFI_PASSWORD` are only used when RainMaker is disabled.
+- RainMaker Classic is enabled by default and starts after Wi-Fi connects and
+  the system clock becomes valid. The local identity is copied from
+  `secrets.h` into the `fctry` partition before the agent starts.
+- Telegram is disabled by default in `include/config.h`; the web settings page
+  cannot enable it in this build.
 - `secrets.h.example` files contain placeholders. Local `secrets.h` files are
   ignored by Git; preserve an already populated secrets file and create one
   from the example only if it does not exist.
@@ -80,7 +85,7 @@ returns ON. Every interface uses the same pause state machine.
 
 The shared `startPause()`, `cancelPause()`, and `getRemainingSeconds()` routines
 are used by the physical button, web handlers, RainMaker callback, and Telegram
-task. A FreeRTOS critical section protects pause state. A dedicated high-
+task (when compiled in). A FreeRTOS critical section protects pause state. A dedicated high-
 priority timer task on the other ESP32 core checks expiration using rollover-
 safe `millis()` arithmetic; Wi-Fi, RainMaker, and Telegram do not determine
 whether the relay returns ON. The timer never uses `delay()`.
@@ -102,9 +107,9 @@ NTP uses `pool.ntp.org`, `time.windows.com`, and `time.nist.gov`. Unix timestamp
 remain UTC for recovery calculations; local time conversion is configured for
 India Standard Time (UTC+05:30, `IST-5:30`). Time synchronization failures do
 not affect the active local countdown. Network/cloud outages can delay remote
-status updates or notifications, but do not stop the timer. Telegram HTTPS
-work runs in its own task; web and cloud still share Wi-Fi and the ESP32's
-network resources.
+status updates or notifications, but do not stop the timer. If enabled,
+Telegram HTTPS work runs in its own task; web and cloud still share Wi-Fi and
+the ESP32's network resources.
 
 The web server is the Arduino core's built-in synchronous `WebServer`: it avoids
 an additional async-server dependency and handles these short local endpoints
@@ -130,26 +135,28 @@ a trusted LAN/VPN; never forward port 80 to the public internet.
 The custom partition table reserves 20 KB for NVS, 8 KB for OTA metadata, two
 0x1F0000-byte OTA app slots, and 24 KB for RainMaker factory NVS. The app and
 OTA metadata offsets match the Arduino-ESP32 PlatformIO uploader (app at
-`0x10000`, OTA metadata at `0xE000`). There is no filesystem or core-dump
-partition because the firmware does not use a filesystem and both OTA slots
-must remain large enough for the complete application. Use this same
-partition table when building with Arduino IDE. A firmware upload that changes
+`0x10000`, second OTA app at `0x200000`, OTA metadata at `0xE000`). There is no
+filesystem or core-dump partition because the firmware does not use one and
+both OTA slots must remain large enough for the complete application. Use this
+same partition table when building with Arduino IDE. A firmware upload that changes
 the partition table can erase previously stored settings; the firmware will
 then start with the relay ON unless a valid pause record remains.
 The ESP-IDF boot log may report that no core-dump partition was found; this is
 expected and does not prevent normal operation.
 
-The PlatformIO pre-build hook in `scripts/patch_rmaker_sntp.py` updates the
-bundled RainMaker header's deprecated `sntp.h` include to the supported
-`esp_sntp.h` include. It makes only this idempotent, one-line change in the
-installed framework package and fails clearly if the expected header changes.
+The PlatformIO pre-build hooks patch the bundled RainMaker header's deprecated
+`sntp.h` include to `esp_sntp.h`, correct the missing spaces around `PRIu32` in
+the diagnostics format string, and update the Arduino BT-use fallback. The BT
+patch makes the core link its strong `btInUse()` implementation. These
+idempotent compatibility patches fail clearly if the expected framework source
+changes.
 
 The `scripts/compress_web_page.py` pre-build hook gzip-compresses the embedded
 dashboard and generates a header under `.pio/build`; the server marks the page
 as gzip encoded, which current browsers decode automatically. This keeps the
 all-interfaces firmware within both OTA slots without disabling the optional
-DS3231 support. The current firmware image is about 2,016,448 bytes, leaving
-about 15 KB in each 0x1F0000-byte slot. RAM use is about 63 KB (19%). Recheck
+DS3231 support. The current firmware image is about 2,017,344 bytes, leaving
+about 14 KB in each 0x1F0000-byte slot. RAM use is about 63 KB (19%). Recheck
 the raw `.bin` size after adding libraries or features; the ELF size report
 alone does not include the full image-header overhead.
 
@@ -229,8 +236,10 @@ low-voltage wiring, and checked by a qualified electrician.
 2. Set `WEB_USERNAME` and a strong `WEB_PASSWORD`.
 3. Create a Telegram bot and set its token and allowed chat ID(s) as described
    below. The chat IDs in the example are strings.
-4. With `ENABLE_RAINMAKER 1`, provision Wi-Fi in the RainMaker app. If you set
-   `ENABLE_RAINMAKER 0`, fill in `WIFI_SSID` and `WIFI_PASSWORD` instead.
+4. Configure `WIFI_SSID` and `WIFI_PASSWORD` in `include/secrets.h`. Wi-Fi
+   connection starts before the RainMaker agent. Install the matching RainMaker
+   host-driven identity in the `fctry` partition separately; do not put the
+   private key in source code or `secrets.h`.
 
 Never commit `secrets.h` or share the Telegram token. `include/config.h` and
 `include/secrets.h` provide compiled defaults; editable operational settings
@@ -238,7 +247,7 @@ are saved as runtime overrides in NVS.
 
 ## Web interface
 
-After Wi-Fi provisioning, connect your phone or computer to the same trusted
+After Wi-Fi connects, connect your phone or computer to the same trusted
 Wi-Fi network/subnet as the ESP32. The Serial Monitor prints the device IP and
 the direct URL (`http://<device-ip>/`) after it connects; a custom web port is
 included in the URL. If you missed the
@@ -265,14 +274,16 @@ All routes, including unknown routes, require Basic Auth.
 
 Open **Administrator settings** on the dashboard to edit the pause duration and
 re-trigger policy; safe relay, button, and LED GPIOs and polarities; debounce,
-LED, and NVS intervals; web port; NTP servers and timezone; RainMaker
-provisioning details; Wi-Fi override credentials; web login; Telegram token and
+LED, and NVS intervals; web port; NTP servers and timezone; Wi-Fi override
+credentials; web login; Telegram token and
 allowlist; and whether RainMaker and Telegram start. Settings are validated,
 stored together in NVS, and applied after an automatic reboot; changing them
 does not require a firmware upload. Cancel an active pause before saving or
 resetting settings. The web server stays enabled when compiled in, so the
 administrator page remains available; build-time feature availability still
 depends on the `ENABLE_*` flags.
+Telegram is not compiled into the default firmware (`ENABLE_TELEGRAM=0`), so
+its settings remain unavailable until that flag is explicitly enabled.
 
 The web panel changes the configured pause duration and applies it after its
 normal settings reboot. Telegram `/duration <minutes>` and the writable
@@ -294,10 +305,15 @@ network, keep the device physically protected, and never forward the web port
 to the public internet. This HTTP admin panel is not suitable for untrusted or
 public networks.
 
-When RainMaker is enabled, leave the custom Wi-Fi override unchecked to use
-SoftAP provisioning. The override is useful for a known network or for
-non-RainMaker operation. Complete a first-time RainMaker claim in the app
-before switching an already-provisioned device to custom Wi-Fi credentials.
+The firmware starts `WiFi.begin()` with the configured credentials before
+starting the Classic agent. Before RainMaker node initialization, it copies the
+identity in the local, Git-ignored `include/secrets.h` into factory NVS using
+the keys `node_id`, `client_cert`, `client_key`, and `mqtt_host`. These values
+must belong to the same RainMaker deployment. The factory partition is
+initialized and updated only when a value changes; an NVS error prevents the
+RainMaker agent from starting. Do not commit `secrets.h` or distribute firmware
+images containing a private key. The administrator Wi-Fi override, when
+enabled, is used before the RainMaker agent as well.
 
 The dashboard and Telegram `/status` include relay/pause state, countdown,
 configured duration and retrigger behavior, Wi-Fi/IP, RainMaker and Telegram
@@ -329,34 +345,40 @@ The default NTP sources and India timezone can be changed through the
 administrator panel. Unix timestamps remain UTC; timezone conversion affects
 display only, never the timer interval.
 
-## ESP RainMaker provisioning
+## ESP RainMaker Classic
 
-1. Install the **ESP RainMaker** app from the iOS App Store or Google Play and
-   sign in/create an account.
-2. Build and flash with RainMaker enabled. On first startup, the serial log
-   prints a QR code and the SoftAP provisioning service name
-   (`RelayPause`) plus proof-of-possession (`relay123`).
-3. In the app, add a device and scan the serial QR code (or enter the displayed
-   provisioning details), connect to the device's temporary SoftAP when
-   prompted, and provide the 2.4 GHz Wi-Fi credentials.
-4. Complete claiming/onboarding in the app. The device exposes **Relay Pause**:
-   Switch ON starts the pause, Switch OFF cancels it. **Configured Duration
-   (min)** is writable while idle; remaining minutes, RTC/network health,
-   Wi-Fi/IP, Telegram availability, clock/time, last action, uptime, GPIO
-   configuration, and retrigger/persistence settings are read-only.
+This firmware uses the **ESP RainMaker Classic Agent** provided by the ESP32
+Arduino core (`RMaker.h`), based on Espressif's open-source
+[`esp-rainmaker` repository](https://github.com/espressif/esp-rainmaker). It is
+not RainMaker Neo and does not run a self-hosted RainMaker cloud server.
 
-Provisioning uses SoftAP, not BLE. The service name and proof-of-possession are
-compiled defaults and can be changed in the web administrator panel. Protect
-the device during initial provisioning. SoftAP and normal station
-Wi-Fi use the same radio and are not simultaneous network interfaces in normal
-operation. The custom partition table provides NVS and dual OTA slots for
-RainMaker operation. RainMaker/cloud offline does not disable local controls.
+1. Use the **ESP RainMaker** app/service that corresponds to the deployment
+   where the device certificate was issued.
+2. Before flashing, ensure the `fctry` partition contains the matching
+   host-driven RainMaker identity. The certificate, private key, node ID, and
+   MQTT endpoint must belong together. Use Espressif's admin CLI to create the
+   factory NVS image; never commit or paste the private key into this project.
+3. Configure the 2.4 GHz network in `include/secrets.h` (or enable the web
+   administrator's Wi-Fi override). On startup the ESP32 joins that network
+   first, then starts the Classic agent using its factory identity. Serial
+   output reports Wi-Fi and RainMaker cloud state; no BLE QR is expected.
+4. Once the device is online, the app exposes **Relay Pause**: Switch ON starts
+   the pause and Switch OFF cancels it. **Configured Duration (min)** is
+   writable while idle; remaining minutes, RTC/network health, Wi-Fi/IP,
+   Telegram availability, clock/time, last action, uptime, GPIO configuration,
+   and retrigger/persistence settings are read-only.
 
-If provisioning must be reset, erase the device flash/NVS and provision it
-again. This also clears saved pause state and credentials. Do not erase flash
-while relying on a persisted pause.
+The partition table reserves 24 KB at `0x3F0000` for RainMaker factory NVS.
+The firmware seeds that partition from `secrets.h` at startup, so a separate
+factory-NVS image is not required. If the supplied identity is invalid or
+belongs to another deployment, Wi-Fi still connects, but the RainMaker agent
+cannot authenticate. RainMaker/cloud offline does not disable local controls.
 
 ## Telegram bot
+
+Telegram is optional and disabled in the default firmware to avoid the CPU and
+heap pressure observed when its HTTPS polling ran alongside RainMaker. The
+following setup applies only to builds with `ENABLE_TELEGRAM=1`.
 
 1. In Telegram, message **@BotFather**, run `/newbot`, and initially set the
    token in `TELEGRAM_BOT_TOKEN` in `secrets.h.example`'s local copy. The token
@@ -389,8 +411,9 @@ If the trust chain changes, update the CA from its official source.
 - [ ] Confirm the LED is solid ON on Wi-Fi, blinks without Wi-Fi, and turns OFF
       during a pause regardless of Wi-Fi.
 - [ ] Press the GPIO27-to-GND button and check debounce (one trigger per press).
-- [ ] Trigger pause from web, RainMaker, and Telegram; check other interfaces
-      reflect the same state.
+- [ ] Trigger pause from web and RainMaker; check both reflect the same state.
+- [ ] If Telegram is compiled in, trigger pause there and check other
+      interfaces reflect the same state.
 - [ ] Retrigger while paused and verify the configured administrator policy.
 - [ ] Cancel from each available interface and confirm relay ON immediately.
 - [ ] Let the timer expire; verify relay turns ON without Wi-Fi or internet.
@@ -400,8 +423,9 @@ If the trust chain changes, update the CA from its official source.
       verify the saved UTC end time restores the correct remaining interval.
 - [ ] Without a DS3231, confirm Wi-Fi loss alone does not interrupt the
       `millis()` countdown; note that time spent fully unpowered is unknowable.
-- [ ] Change duration through the web panel, Telegram `/duration`, and RainMaker
-      **Configured Duration (min)**; confirm it applies to the next pause.
+- [ ] Change duration through the web panel and RainMaker **Configured
+      Duration (min)**; confirm it applies to the next pause.
+- [ ] If Telegram is compiled in, change duration with `/duration`.
 - [ ] Change pause duration/retrigger policy in the web admin; verify it
       persists after reboot without a firmware upload.
 - [ ] Try an unsafe or duplicate GPIO in the settings API/form and verify the
@@ -417,14 +441,16 @@ If the trust chain changes, update the CA from its official source.
 
 ## Troubleshooting
 
-- **RainMaker provisioning QR is missing:** check Serial Monitor at 115200,
-  ensure `ENABLE_RAINMAKER` is 1, and verify SoftAP provisioning begins.
-- **Provisioning fails or the app cannot claim the device:** use 2.4 GHz Wi-Fi,
-  check the displayed service name/POP, ensure the phone can reach the SoftAP,
-  and retry after a flash erase if the device has stale provisioning data.
-- **Telegram is silent:** check the saved bot token and allowlist in the web
-  admin panel, `/start`, internet, NTP time, and TLS logs. Do not use an
-  insecure TLS mode.
+- **RainMaker is offline:** confirm Wi-Fi connects and NTP sets a valid clock.
+  The firmware copies the matching node ID, certificate, private key, and MQTT
+  endpoint from local `secrets.h` into factory NVS before starting the agent.
+  Check for NVS setup errors and TLS verification errors in the serial log.
+- **`-Wliteral-suffix` from `esp_diagnostics.h`:** the PlatformIO pre-build
+  hook fixes the bundled `PRIu32` string concatenation. Confirm the pre-build
+  script ran and that the expected framework version is installed.
+- **Telegram is unavailable:** it is disabled in the default build. If enabled,
+  check the saved bot token and allowlist, internet access, NTP time, and TLS
+  logs. Do not use an insecure TLS mode.
 - **RTC not detected or time invalid:** check DS3231 power, common ground,
   GPIO21/22 wiring, 3.3 V I2C levels, and the backup cell. Connect to Wi-Fi
   once so NTP can set an RTC whose oscillator-stop flag is set; check that

@@ -33,6 +33,7 @@
 #include <RMaker.h>
 #include <WiFiProv.h>
 #include <esp_rmaker_common_events.h>
+#include <esp_rmaker_factory.h>
 #endif
 
 #if ENABLE_TELEGRAM
@@ -64,7 +65,7 @@ uint32_t pauseDurationMs = 0;
 bool persistencePending = false;
 bool restoreNeedsTimeCorrection = false;
 uint64_t restoredEndEpoch = 0;
-std::atomic<bool> wifiConnectedOnce{false};
+std::atomic<bool> wifiCredentialsAvailable{false};
 std::atomic<bool> rainmakerConnected{false};
 std::atomic<bool> telegramConnected{false};
 std::atomic<uint32_t> telegramLastSuccessAt{0};
@@ -1194,11 +1195,10 @@ footer{margin-top:24px;color:#799ba8;font-size:11px;text-align:center}
 <div class="admin-field"><label for="ntp1">NTP server 1</label><input id="ntp1" name="ntp1" type="text" maxlength="63" autocomplete="off" spellcheck="false" required></div>
 <div class="admin-field"><label for="ntp2">NTP server 2</label><input id="ntp2" name="ntp2" type="text" maxlength="63" autocomplete="off" spellcheck="false" required></div>
 <div class="admin-field"><label for="ntp3">NTP server 3</label><input id="ntp3" name="ntp3" type="text" maxlength="63" autocomplete="off" spellcheck="false" required></div>
-<div class="admin-field"><label for="rainmakerService">RainMaker provisioning name</label><input id="rainmakerService" name="rainmakerService" type="text" maxlength="31" autocomplete="off" spellcheck="false" required></div>
-<div class="admin-field"><label for="rainmakerPop">New RainMaker proof-of-possession</label><input id="rainmakerPop" name="rainmakerPop" type="password" maxlength="23" autocomplete="new-password" spellcheck="false" placeholder="Saved; blank keeps current"></div>
+<p class="wide">RainMaker credentials from local <code>secrets.h</code> are copied into factory NVS before the agent starts. Wi-Fi connects first from the credentials below or from <code>secrets.h</code>.</p>
 <label class="admin-check wide"><input id="enableRainmaker" name="enableRainmaker" type="checkbox" autocomplete="off"><span>Start RainMaker (firmware must include it)</span></label>
 <label class="admin-check wide"><input id="enableTelegram" name="enableTelegram" type="checkbox" autocomplete="off"><span>Start Telegram (firmware must include it)</span></label>
-<label class="admin-check wide"><input id="wifiOverride" name="wifiOverride" type="checkbox" autocomplete="off"><span>Use custom Wi-Fi credentials instead of RainMaker provisioning</span></label>
+<label class="admin-check wide"><input id="wifiOverride" name="wifiOverride" type="checkbox" autocomplete="off"><span>Use Wi-Fi credentials configured here instead of secrets.h (advanced)</span></label>
 <div class="admin-field"><label for="wifiSsid">New Wi-Fi SSID</label><input id="wifiSsid" name="wifiSsid" type="text" maxlength="32" autocomplete="off" spellcheck="false" placeholder="Saved; enter with password to replace"></div>
 <div class="admin-field"><label for="wifiPassword">New Wi-Fi password</label><input id="wifiPassword" name="wifiPassword" type="password" maxlength="64" autocomplete="new-password" spellcheck="false" placeholder="Saved; blank keeps current"></div>
 <div class="admin-field"><label for="webUsername">New web username</label><input id="webUsername" name="webUsername" type="text" maxlength="39" autocomplete="username" spellcheck="false" placeholder="Saved; blank keeps current"></div>
@@ -1273,7 +1273,7 @@ setValue('buttonDebounceMs',s.buttonDebounceMs);setValue('statusLedBlinkMs',s.st
 setValue('webPort',s.webPort);byId('persistPause').checked=s.persistPause;
 setValue('persistIntervalSeconds',s.persistIntervalSeconds);setValue('timezone',s.timezone);
 setValue('ntp1',s.ntp1);setValue('ntp2',s.ntp2);setValue('ntp3',s.ntp3);
-setValue('rainmakerService',s.rainmakerService);byId('enableRainmaker').checked=s.enableRainmaker;
+byId('enableRainmaker').checked=s.enableRainmaker;
 byId('enableRainmaker').disabled=!s.rainmakerAvailable;byId('enableTelegram').checked=s.enableTelegram;
 byId('enableTelegram').disabled=!s.telegramAvailable;byId('wifiOverride').checked=s.wifiOverride;
 byId('adminMessage').textContent='Configured: custom Wi-Fi '+(s.customWifiConfigured?'yes':'no')+', web login '+(s.webAuthConfigured?'yes':'no')+', Telegram '+(s.telegramConfigured?'yes':'no')+'.';
@@ -1291,7 +1291,6 @@ relayActiveLow:v('relayActiveLow')==='true',statusLedActiveLow:v('statusLedActiv
 buttonDebounceMs:n('buttonDebounceMs'),statusLedBlinkMs:n('statusLedBlinkMs'),webPort:n('webPort'),
 persistPause:b('persistPause'),persistIntervalSeconds:n('persistIntervalSeconds'),
 timezone:v('timezone'),ntp1:v('ntp1'),ntp2:v('ntp2'),ntp3:v('ntp3'),
-rainmakerService:v('rainmakerService'),rainmakerPop:v('rainmakerPop'),
 enableRainmaker:b('enableRainmaker'),enableTelegram:b('enableTelegram'),
 wifiOverride:b('wifiOverride'),wifiSsid:v('wifiSsid'),wifiPassword:v('wifiPassword'),
 webUsername:v('webUsername'),webPassword:v('webPassword'),telegramToken:v('telegramToken'),
@@ -1463,7 +1462,6 @@ void handleAdminSettingsGet() {
   response["ntp1"] = adminSettings.ntpServers[0];
   response["ntp2"] = adminSettings.ntpServers[1];
   response["ntp3"] = adminSettings.ntpServers[2];
-  response["rainmakerService"] = adminSettings.rainmakerService;
   response["enableRainmaker"] = adminSettings.enableRainmaker != 0;
   response["enableTelegram"] = adminSettings.enableTelegram != 0;
   response["wifiOverride"] = adminSettings.wifiOverride != 0;
@@ -1606,14 +1604,8 @@ void handleAdminSettingsPost() {
       !readOptionalText(body, "ntp2", next.ntpServers[1], sizeof(next.ntpServers[1]), false) ||
       !validHostname(next.ntpServers[1]) ||
       !readOptionalText(body, "ntp3", next.ntpServers[2], sizeof(next.ntpServers[2]), false) ||
-      !validHostname(next.ntpServers[2]) ||
-      !readOptionalText(body, "rainmakerService", next.rainmakerService,
-                        sizeof(next.rainmakerService), false) ||
-      !readOptionalText(body, "rainmakerPop", next.rainmakerPop,
-                        sizeof(next.rainmakerPop)) ||
-      next.rainmakerService[0] == '\0' ||
-      strlen(next.rainmakerPop) < 8) {
-    sendWebError(400, "invalid timezone, NTP server, or RainMaker setting");
+      !validHostname(next.ntpServers[2])) {
+    sendWebError(400, "invalid timezone or NTP server");
     return;
   }
 
@@ -1808,7 +1800,6 @@ uint32_t lastRainmakerDetailsAt = 0;
 bool rainmakerReportedActive = false;
 int rainmakerReportedMinutes = -1;
 bool rainmakerHasReported = false;
-std::atomic<bool> provisioningActive{true};
 SemaphoreHandle_t rainmakerParamMutex = nullptr;
 
 void rainmakerConnectionEvent(void *, esp_event_base_t eventBase,
@@ -1864,40 +1855,55 @@ void rainmakerWriteCallback(Device *, Param *param, const param_val_t value,
   }
 }
 
-void rainmakerProvisioningEvent(arduino_event_t *event) {
-  switch (event->event_id) {
-    case ARDUINO_EVENT_PROV_START:
-      logMessage(LOG_INFO, "RainMaker SoftAP provisioning started; SSID: %s",
-                 adminSettings.rainmakerService);
-      printQR(adminSettings.rainmakerService, adminSettings.rainmakerPop,
-              "softap");
-      break;
-    case ARDUINO_EVENT_PROV_CRED_SUCCESS:
-      provisioningActive.store(false);
-      logMessage(LOG_INFO, "Wi-Fi credentials received from provisioning app");
-      break;
-    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
-      provisioningActive.store(false);
-      wifiConnectedOnce.store(true);
-      {
-        const String ip = WiFi.localIP().toString();
-        logMessage(LOG_INFO, "Wi-Fi connected: %s", ip.c_str());
-#if ENABLE_WEB
-        if (adminSettings.webPort == 80) {
-          logMessage(LOG_INFO, "Web UI: http://%s/", ip.c_str());
-        } else {
-          logMessage(LOG_INFO, "Web UI: http://%s:%u/", ip.c_str(),
-                     adminSettings.webPort);
-        }
-#endif
-      }
-      break;
-    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
-      logMessage(LOG_WARN, "Wi-Fi disconnected; local timer continues");
-      break;
-    default:
-      break;
+bool setRainmakerFactoryValue(const char *key, const char *value) {
+  if (value == nullptr || value[0] == '\0') {
+    logMessage(LOG_ERROR, "RainMaker factory credential '%s' is empty", key);
+    return false;
   }
+
+  const size_t valueLength = strlen(value);
+  if (esp_rmaker_factory_get_size(key) == valueLength) {
+    void *storedValue = esp_rmaker_factory_get(key);
+    if (storedValue != nullptr) {
+      const bool unchanged = memcmp(storedValue, value, valueLength) == 0;
+      free(storedValue);
+      if (unchanged) return true;
+    }
+  }
+
+  const esp_err_t result = esp_rmaker_factory_set(
+      key, const_cast<char *>(value), valueLength);
+  if (result != ESP_OK) {
+    logMessage(LOG_ERROR, "Could not write RainMaker factory value '%s': %s",
+               key, esp_err_to_name(result));
+    return false;
+  }
+  return true;
+}
+
+bool initializeRainmakerFactoryCredentials() {
+  const esp_err_t initResult = esp_rmaker_factory_init();
+  if (initResult != ESP_OK) {
+    logMessage(LOG_ERROR, "Could not initialize RainMaker factory NVS: %s",
+               esp_err_to_name(initResult));
+    return false;
+  }
+
+  // These keys are read by the bundled RainMaker Classic agent.
+  struct FactoryValue {
+    const char *key;
+    const char *value;
+  };
+  const FactoryValue values[] = {
+      {"node_id", node_id},
+      {"client_cert", certificate},
+      {"client_key", private_key},
+      {"mqtt_host", mqtt_host},
+  };
+  for (const FactoryValue &item : values) {
+    if (!setRainmakerFactoryValue(item.key, item.value)) return false;
+  }
+  return true;
 }
 
 void beginRainmaker() {
@@ -1906,6 +1912,11 @@ void beginRainmaker() {
     logMessage(LOG_ERROR, "Could not create RainMaker parameter mutex");
     return;
   }
+  if (!initializeRainmakerFactoryCredentials()) {
+    logMessage(LOG_ERROR, "RainMaker agent not started; identity setup failed");
+    return;
+  }
+  RMaker.setTimeSync(true);
   Node node = RMaker.initNode("Relay Pause");
   rainmakerSwitch = new Switch("Relay Pause", nullptr, false);
   if (rainmakerSwitch == nullptr) {
@@ -1972,23 +1983,35 @@ void beginRainmaker() {
   const esp_err_t startResult = RMaker.start();
   if (startResult != ESP_OK) {
     logMessage(LOG_ERROR, "RainMaker start failed: %s", esp_err_to_name(startResult));
-  }
-
-  WiFi.onEvent(rainmakerProvisioningEvent);
-  if (adminSettings.wifiOverride) {
-    provisioningActive.store(false);
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(adminSettings.wifiSsid, adminSettings.wifiPassword);
-    logMessage(LOG_INFO, "RainMaker enabled; joining configured Wi-Fi");
   } else {
-    provisioningActive.store(true);
-    WiFiProv.beginProvision(WIFI_PROV_SCHEME_SOFTAP,
+    WiFiProv.beginProvision(WIFI_PROV_SCHEME_BLE,
                             WIFI_PROV_SCHEME_HANDLER_NONE,
                             WIFI_PROV_SECURITY_1,
                             adminSettings.rainmakerPop,
-                            adminSettings.rainmakerService);
-    logMessage(LOG_INFO, "RainMaker initialized with SoftAP provisioning");
+                            adminSettings.rainmakerService,
+                            nullptr, nullptr, false);
+    logMessage(LOG_INFO,
+               "RainMaker agent task started with configured factory identity");
   }
+}
+
+void serviceRainmakerStartup() {
+  static bool startupAttempted = false;
+  static bool waitingForTimeLogged = false;
+  if (startupAttempted || !adminSettings.enableRainmaker ||
+      WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+  if (!validEpoch(time(nullptr))) {
+    if (!waitingForTimeLogged) {
+      logMessage(LOG_INFO, "RainMaker startup waiting for network time");
+      waitingForTimeLogged = true;
+    }
+    return;
+  }
+
+  startupAttempted = true;
+  beginRainmaker();
 }
 
 void serviceRainmakerReports() {
@@ -2095,6 +2118,7 @@ void serviceRainmakerReports() {
 WiFiClientSecure telegramClient;
 UniversalTelegramBot *telegramBot = nullptr;
 TaskHandle_t telegramTaskHandle = nullptr;
+bool telegramStartupAttempted = false;
 long telegramLastUpdateId = 0;
 
 bool telegramChatAllowed(const String &chatId) {
@@ -2298,6 +2322,13 @@ void beginTelegram() {
   }
   logMessage(LOG_INFO, "Telegram polling task started");
 }
+
+void serviceTelegramStartup() {
+  // Wait for Wi-Fi before allocating TLS and Telegram client resources.
+  if (telegramStartupAttempted || WiFi.status() != WL_CONNECTED) return;
+  telegramStartupAttempted = true;
+  beginTelegram();
+}
 #endif
 
 bool timeConfigured = false;
@@ -2323,10 +2354,7 @@ void serviceWifiReconnect() {
     configureNetworkTimeIfReady();
     return;
   }
-#if ENABLE_RAINMAKER
-  if (adminSettings.enableRainmaker && provisioningActive.load()) return;
-#endif
-  if (!wifiConnectedOnce.load()) return;
+  if (!wifiCredentialsAvailable.load()) return;
 
   const uint32_t now = millis();
   if (static_cast<uint32_t>(now - reconnectAttemptAt) < reconnectDelayMs) return;
@@ -2358,14 +2386,13 @@ void reportStartupBanner() {
              ENABLE_WEB ? "enabled" : "disabled",
              adminSettings.enableRainmaker ? "enabled" : "disabled",
              adminSettings.enableTelegram ? "enabled" : "disabled");
-  logMessage(LOG_INFO, "Wi-Fi IP: pending (joining network or provisioning)");
+  logMessage(LOG_INFO, "Wi-Fi IP: pending (joining configured network)");
   logMessage(LOG_INFO, "----------------------------------------");
 }
 
 void networkEvent(arduino_event_t *event) {
   switch (event->event_id) {
     case ARDUINO_EVENT_WIFI_STA_GOT_IP:
-      wifiConnectedOnce.store(true);
       {
         const String ip = WiFi.localIP().toString();
         logMessage(LOG_INFO, "Connected; IP: %s", ip.c_str());
@@ -2453,26 +2480,16 @@ void setup() {
   }
 
   WiFi.setAutoReconnect(true);
-  WiFi.setSleep(false);
-#if ENABLE_TELEGRAM
-  if (adminSettings.enableTelegram) beginTelegram();
-#endif
-#if ENABLE_RAINMAKER
-  if (adminSettings.enableRainmaker) {
-    beginRainmaker();
-  } else
-#endif
-  {
-#if ENABLE_RAINMAKER
-    provisioningActive.store(false);
-#endif
+  // Keep modem sleep enabled; ESP32 BLE/Wi-Fi coexistence requires it.
   WiFi.onEvent(networkEvent);
   WiFi.mode(WIFI_STA);
-    if (adminSettings.wifiOverride) {
-      WiFi.begin(adminSettings.wifiSsid, adminSettings.wifiPassword);
-    } else {
-      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-    }
+  wifiCredentialsAvailable.store(true);
+  if (adminSettings.wifiOverride) {
+    WiFi.begin(adminSettings.wifiSsid, adminSettings.wifiPassword);
+    logMessage(LOG_INFO, "Joining Wi-Fi configured in administrator settings");
+  } else {
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    logMessage(LOG_INFO, "Joining Wi-Fi configured in secrets.h");
   }
 
 #if ENABLE_WEB
@@ -2492,7 +2509,11 @@ void loop() {
   if (webServer != nullptr) webServer->handleClient();
 #endif
 #if ENABLE_RAINMAKER
+  serviceRainmakerStartup();
   serviceRainmakerReports();
+#endif
+#if ENABLE_TELEGRAM
+  serviceTelegramStartup();
 #endif
   serviceStatusLed();
   if (restartRequested.load() &&

@@ -53,7 +53,7 @@
 #define ENABLE_RAINMAKER 1
 #endif
 #ifndef ENABLE_TELEGRAM
-#define ENABLE_TELEGRAM 1
+#define ENABLE_TELEGRAM 0
 #endif
 #ifndef ENABLE_DS3231_RTC
 #define ENABLE_DS3231_RTC 1

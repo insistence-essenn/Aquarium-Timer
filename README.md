@@ -1,11 +1,63 @@
 # ESP32 Aquarium Relay Pause Timer
 
+[![Platform](https://img.shields.io/badge/platform-ESP32-00979D?logo=espressif&logoColor=white)](https://www.espressif.com/en/products/socs/esp32)
+[![Framework](https://img.shields.io/badge/framework-Arduino-00979D?logo=arduino&logoColor=white)](https://www.arduino.cc/)
+[![Build system](https://img.shields.io/badge/build-PlatformIO-F5822A?logo=platformio&logoColor=white)](https://platformio.org/)
+[![License](https://img.shields.io/badge/license-Apache--2.0-3DA639)](LICENSE)
+
+**Repository:** [github.com/insistence-essenn/Aquarium-Timer](https://github.com/insistence-essenn/Aquarium-Timer) · **Hardware:** classic ESP32 DevKit / ESP-WROOM-32 · **Status:** documented reference implementation
+
+> Looking for an **ESP32 aquarium timer**, **fish-tank relay controller**,
+> **timed feed-pump pause**, **ESP RainMaker aquarium automation**, or a
+> **Wi-Fi relay timer with DS3231 backup RTC**? You are in the right project.
+> Share or bookmark the canonical repository link above so builders find the
+> current wiring, firmware, and security guidance.
+
 An aquarium automation project for an ESP32 timed relay pause, built with
 PlatformIO. A local `millis()` state machine turns the relay OFF for a
 configurable interval and then returns it ON, independent of Wi-Fi or cloud
 availability. Control and monitoring are available from an accessible
 mobile/laptop web dashboard, the ESP RainMaker app, and a physical button.
 Optional Telegram support is disabled in the default build.
+
+## Why this project
+
+Aquarium equipment should keep behaving predictably when cloud services or an
+internet connection do not. This controller runs the pause countdown locally,
+uses a physical button as a reliable fallback, and treats remote interfaces as
+additional controls rather than timer dependencies. A battery-backed DS3231
+can preserve wall-clock time through an outage, allowing a saved pause to be
+recovered accurately after power returns.
+
+| Need | What this project provides |
+| --- | --- |
+| Feed/maintenance pause | Turns the configured relay OFF, then restores it automatically. |
+| Local-first operation | `millis()` timing continues without Wi-Fi, cloud, or Telegram. |
+| Recovery after power loss | NVS persistence; optional DS3231 improves offline recovery accuracy. |
+| Multiple controls | Momentary dry-contact switch, authenticated LAN dashboard, RainMaker, and optional Telegram. |
+| Safe configuration | Validated runtime settings, GPIO conflict checks, and explicit mains-separation guidance. |
+
+## Quick start
+
+1. Use a **classic ESP32 DevKit/WROOM-32**, not an ESP8266 or ESP32-C3/S3 board.
+2. Copy `include/secrets.h.example` to the ignored `include/secrets.h` and set
+   Wi-Fi plus a strong dashboard password. Do not commit that file.
+3. Wire the relay, button, LED, and optional DS3231 exactly as shown in the
+   [wiring diagram](./wiring-diagram.svg). Leave mains disconnected for the
+   first test.
+4. Build and flash with PlatformIO:
+
+   ```powershell
+   pio run -e esp32dev -t upload
+   pio device monitor -e esp32dev
+   ```
+
+5. Confirm the relay state using a safe low-voltage test load before connecting
+   aquarium equipment. Open the printed local URL only from a trusted LAN.
+
+The default pause is 30 minutes. A pause de-energizes an active-low relay;
+canceling or expiry re-energizes it. Verify this behavior with your own relay,
+because relay modules do not all use the same input polarity.
 
 This repository is useful for searches such as **ESP32 aquarium timer**,
 **ESP32 timed relay**, **relay pause controller**, **ESP RainMaker switch**,
@@ -36,14 +88,18 @@ Suggested GitHub topics: `esp32`, `aquarium`, `relay`, `esp-rainmaker`,
 
 ## Contents
 
+- [Why this project](#why-this-project)
+- [Quick start](#quick-start)
 - [Project assumptions and behavior](#assumptions)
 - [PlatformIO build and upload](#platformio-target-and-dependencies)
 - [Wiring and safety](#wiring)
+- [Architecture and production readiness](#architecture-and-production-readiness)
 - [Web dashboard and administrator settings](#web-interface)
 - [ESP RainMaker Classic](#esp-rainmaker-classic)
 - [Telegram setup](#telegram-bot)
 - [Timekeeping and recovery](#timekeeping-and-reboot-fallback)
 - [Testing and troubleshooting](#test-checklist)
+- [Security, deployment, and support](#security-deployment-and-support)
 
 PlatformIO firmware for a classic ESP32 DevKit/WROOM-32 board. The CP2102 is
 the board's USB-to-serial bridge; it is not the microcontroller. The relay is
@@ -116,6 +172,46 @@ an additional async-server dependency and handles these short local endpoints
 in the normal loop task. Basic Auth uses unencrypted HTTP, so expose it only to
 a trusted LAN/VPN; never forward port 80 to the public internet.
 
+## Architecture and production readiness
+
+```text
+Physical button ─┐
+Web dashboard ──┼─> shared pause state ─> dedicated timer task ─> relay output
+RainMaker ──────┤             │                      │
+Telegram* ──────┘             │                      └─> NVS pause record
+                               ├─> status LED / API / cloud reports
+DS3231* ─> system clock ──────┴─> reboot-time recovery and NTP correction
+```
+
+`*` Optional. The running relay timer never requires a network connection,
+RainMaker, Telegram, NTP, or an RTC.
+
+| Area | Implemented behavior | Operator responsibility |
+| --- | --- | --- |
+| Timing | Rollover-safe local timer task; no blocking `delay()` in countdown control. | Test the configured duration and retrigger policy with the real relay. |
+| Persistence | Saves pause state to NVS on change and periodically while paused. | Do not flash/erase during an active pause unless you accept state loss. |
+| Power recovery | Uses RTC/NTP UTC time when valid; otherwise restores the latest estimate. | Install and test a compatible DS3231 and backup cell if outage accuracy matters. |
+| Input safety | GPIO settings are range-checked and DS3231 pin conflicts are rejected. | Keep all button wiring dry-contact only; do not connect external voltage. |
+| Network | Local dashboard uses authentication; remote integrations are optional. | Isolate the controller on a trusted network and keep credentials secret. |
+| Electrical safety | Control and relay-contact wiring are separated in the diagram. | Use a correctly rated enclosure, fuse, relay, cable, and qualified mains installer. |
+
+This is a capable controller firmware, not a certified safety system. Do not
+use it as the sole protection against flooding, overheating, electric shock,
+or loss of life/property. Add independent, appropriately rated protection for
+any critical aquarium or mains-powered equipment.
+
+### Repository layout
+
+```text
+src/main.cpp                 Production PlatformIO firmware
+include/config.h             Compile-time defaults and GPIO assignments
+include/secrets.h.example    Safe-to-commit secret template
+aquarium_arduino/            Arduino IDE-compatible sketch copy
+scripts/                     Build-time compatibility and dashboard compression hooks
+partitions/                  Dual-OTA RainMaker partition table
+wiring-diagram.svg           Editable wiring and electrical-safety diagram
+```
+
 ## PlatformIO target and dependencies
 
 | Item | Setting |
@@ -183,9 +279,12 @@ GPIO27  -> Optional momentary modular switch -> GND
 GPIO25  -> 220-330 ohm resistor -> LED anode; LED cathode -> GND
 VIN/5V  -> Relay VCC (for a 5 V module)
 GND     -> Relay GND and shared control-side ground
+3V3     -> DS3231 VCC (optional RTC; use 3.3 V I2C levels)
+GPIO21  -> DS3231 SDA
+GPIO22  -> DS3231 SCL
 ```
 
-![ESP32 DevKit relay, button, status LED, and isolated relay-contact wiring](./wiring-diagram.svg)
+![ESP32 DevKit relay, button, status LED, optional DS3231 RTC, and isolated relay-contact wiring](./wiring-diagram.svg)
 
 For the relay contacts, connect supply line/live to COM and NO to the load;
 connect the other side of the load to neutral/supply return. Leave NC unused.
@@ -467,3 +566,43 @@ If the trust chain changes, update the CA from its official source.
 - **Upload cannot open COM port:** close Serial Monitor and other serial tools,
   verify the CP2102/CH340 device and driver in Device Manager, and choose the
   current COM port in PlatformIO.
+
+## Security, deployment, and support
+
+### Before placing the controller into service
+
+- [ ] Keep `include/secrets.h` private; use unique Wi-Fi, web, RainMaker, and
+      Telegram credentials.
+- [ ] Change the default dashboard password before the first network connection.
+- [ ] Place the ESP32 on a trusted LAN/VLAN. Do not expose its HTTP port to the
+      public internet and do not use an untrusted guest Wi-Fi network.
+- [ ] Validate relay polarity, GPIO assignment, and COM/NO behavior with a
+      meter and a low-voltage load.
+- [ ] Confirm the relay, enclosure, wire gauge, fuse, connectors, and power
+      supply are rated for the actual load and local electrical code.
+- [ ] Confirm that a power failure leaves the connected equipment in an
+      acceptable state; the ESP32 cannot energize a relay while unpowered.
+- [ ] Test the physical button, web cancel action, Wi-Fi loss, reboot recovery,
+      and (if installed) DS3231 recovery before unattended use.
+
+### Responsible disclosure and contributions
+
+Please do not publish credentials, certificates, Wi-Fi details, Telegram bot
+tokens, or exploit details in public issues. For a suspected security problem,
+open a private report with the repository maintainer first. For defects and
+feature requests, include the board type, relay type/polarity, firmware commit,
+sanitized serial logs, and clear reproduction steps.
+
+Contributions should keep the controller local-first, avoid blocking the timer
+path, preserve the hardware safety boundary, and update the wiring diagram and
+test checklist whenever pin assignments or electrical behavior change. Review
+the [Apache-2.0 license](LICENSE) before redistribution.
+
+### Project discovery
+
+The canonical source is [insistence-essenn/Aquarium-Timer](https://github.com/insistence-essenn/Aquarium-Timer).
+When linking from guides, forums, or videos, use that URL and terms such as
+`ESP32 aquarium timer`, `aquarium relay pause controller`, `fish tank pump
+timer`, `DS3231 ESP32 relay`, and `ESP RainMaker aquarium controller` so users
+reach the maintained instructions rather than copied firmware with unknown
+credentials or wiring changes.

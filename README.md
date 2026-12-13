@@ -43,7 +43,7 @@ recovered accurately after power returns.
 2. Copy `include/secrets.h.example` to the ignored `include/secrets.h` and set
    Wi-Fi plus a strong dashboard password. Do not commit that file.
 3. Wire the relay, button, LED, and optional DS3231 exactly as shown in the
-   [wiring diagram](./wiring-diagram.svg). Leave mains disconnected for the
+   [wiring diagram](./wiring-diagram-rtc.svg). Leave mains disconnected for the
    first test.
 4. Build and flash with PlatformIO:
 
@@ -284,7 +284,7 @@ GPIO21  -> DS3231 SDA
 GPIO22  -> DS3231 SCL
 ```
 
-![ESP32 DevKit relay, button, status LED, optional DS3231 RTC, and isolated relay-contact wiring](./wiring-diagram.svg)
+![ESP32 DevKit relay, button, status LED, optional DS3231 RTC, and isolated relay-contact wiring](./wiring-diagram-rtc.svg)
 
 For the relay contacts, connect supply line/live to COM and NO to the load;
 connect the other side of the load to neutral/supply return. Leave NC unused.
